@@ -1,0 +1,10 @@
+requests>=2.31
+beautifulsoup4>=4.12
+lxml>=5.0
+feedparser>=6.0
+psycopg[binary,pool]>=3.1
+python-dotenv>=1.0
+pypdf>=4.0
+python-docx>=1.1
+gigachat>=0.1.35
+aiogram>=3.13
