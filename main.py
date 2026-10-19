@@ -10,13 +10,15 @@ import config
 from bot import (
     PAUSED_USERS,
     WAKEUP_EVENT,
-    auto_update_current_screen,
     bot,
     dp,
+    finish_search_progress,
+    init_user_scan_stats,
     notify_new_vacancy,
+    update_search_progress,
 )
 from db.repository import RawVacancy, VacancyRepository, init_db
-from matching.llm_matcher import match_vacancy
+from matching.llm_matcher import match_vacancy, quick_pre_filter
 from parsers.farpost_parser import FarpostParser
 from parsers.hh_rss_parser import HHRssParser
 from resume.reader import extract_resume_text
@@ -29,23 +31,68 @@ logging.basicConfig(
 )
 logger = logging.getLogger("main")
 
+# Строгая привязка к вашему Telegram ID
+TARGET_USER_ID = 8113972122
 
-def get_all_active_users():
-    """Получает список всех пользователей с указанной профессией."""
+
+def get_target_user_profile():
+    """Возвращает профиль только вашего пользователя (8113972122)."""
     try:
         with psycopg.connect(config.DATABASE_URL) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     """
                     SELECT * FROM user_profiles 
-                    WHERE profession IS NOT NULL AND profession != ''
-                    ORDER BY updated_at DESC
-                    """
+                    WHERE chat_id = %s 
+                      AND profession IS NOT NULL 
+                      AND profession != ''
+                    """,
+                    (TARGET_USER_ID,),
                 )
-                return cur.fetchall()
+                return cur.fetchone()
     except Exception as e:
-        logger.warning(f"Не удалось получить список пользователей: {e}")
-        return []
+        logger.warning(f"Не удалось получить профиль пользователя {TARGET_USER_ID}: {e}")
+        return None
+
+
+def get_evaluated_external_ids_set(user_id: int) -> set[tuple[str, str]]:
+    """Загружает все уже оцененные вакансии пользователя ОДНИМ SQL-запросом."""
+    try:
+        with psycopg.connect(config.DATABASE_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT LOWER(v.source), v.external_id
+                    FROM user_vacancies uv
+                    JOIN vacancies v ON v.id = uv.vacancy_id
+                    WHERE uv.user_id = %s
+                    """,
+                    (user_id,),
+                )
+                return {(row[0], str(row[1])) for row in cur.fetchall()}
+    except Exception as e:
+        logger.warning(f"Ошибка загрузки кэша оценок для {user_id}: {e}")
+        return set()
+
+
+def get_cached_requirements_map(source: str) -> dict[str, str]:
+    """Загружает уже известные описания вакансий из БД одним запросом."""
+    try:
+        with psycopg.connect(config.DATABASE_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT external_id, requirements 
+                    FROM vacancies 
+                    WHERE LOWER(source) = LOWER(%s) 
+                      AND requirements IS NOT NULL 
+                      AND requirements != ''
+                    """,
+                    (source,),
+                )
+                return {str(row[0]): row[1] for row in cur.fetchall()}
+    except Exception:
+        return {}
 
 
 def is_city_suitable(vacancy_city: str, user_city: str, vacancy_title: str = "", requirements: str = "") -> bool:
@@ -92,11 +139,20 @@ def get_parsers_for_profile(profile, repo: VacancyRepository):
 
     farpost_queries = [profile.get("profession") or "Программист"]
 
-    farpost_supported_cities = ["vladivostok", "владивосток", "khabarovsk", "хабаровск", "ussuriysk", "уссурийск", "nakhodka", "находка"]
+    farpost_supported_cities = [
+        "vladivostok", "владивосток",
+        "khabarovsk", "хабаровск",
+        "ussuriysk", "уссурийск",
+        "nakhodka", "находка",
+    ]
     city_for_fp = (raw_city or "").strip().lower()
 
     if "farpost" in sources and any(c in city_for_fp for c in farpost_supported_cities):
-        parsers["farpost"] = FarpostParser(keywords=farpost_queries, city=farpost_city)
+        fp_cookies = repo.get_farpost_session(chat_id) if chat_id else None
+        try:
+            parsers["farpost"] = FarpostParser(keywords=farpost_queries, city=farpost_city, cookies=fp_cookies)
+        except TypeError:
+            parsers["farpost"] = FarpostParser(keywords=farpost_queries, city=farpost_city)
 
     if "hh" in sources:
         user_cookies = repo.get_hh_session(chat_id) if chat_id else None
@@ -108,7 +164,13 @@ def get_parsers_for_profile(profile, repo: VacancyRepository):
     return parsers, hh_queries, farpost_queries, raw_city
 
 
-def try_match_resume(vacancy_title: str, company: str, requirements: str, resume_text: str):
+def try_match_resume(
+    vacancy_title: str,
+    company: str,
+    requirements: str,
+    resume_text: str,
+    user_profession: str = "",
+):
     if not resume_text:
         return None
 
@@ -118,30 +180,52 @@ def try_match_resume(vacancy_title: str, company: str, requirements: str, resume
             f"Компания: {company or 'Не указана'}\n"
             f"Требования и описание: {requirements or 'Требования подробно не указаны'}"
         )
-        return match_vacancy(resume_text, vacancy_full_text)
+        return match_vacancy(
+            resume_text,
+            vacancy_full_text,
+            vacancy_title=vacancy_title,
+            user_profession=user_profession,
+        )
     except Exception as e:
         logger.error(f"Не удалось сравнить с резюме: {e}", exc_info=True)
         return None
 
 
-async def process_user_vacancies(user, repo: VacancyRepository):
+async def collect_user_vacancies(user, repo: VacancyRepository):
+    """
+    Собирает вакансии со всех площадок для вашего профиля, считает суммарное число
+    просмотренных объявлений и обновляет информационное сообщение с процентом завершения.
+    """
     chat_id = user["chat_id"]
-    user_city = user.get("city") or ""
-    resume_text = user.get("resume_text") or ""
+    if chat_id in PAUSED_USERS:
+        logger.info(f"⏸ Пропускаем сбор для пользователя {chat_id}: ввод настроек.")
+        return []
 
-    if not resume_text and chat_id == int(config.TELEGRAM_CHAT_ID or 0):
+    init_user_scan_stats(chat_id)
+
+    user_prof = user.get("profession") or ""
+    resume_text = user.get("resume_text") or ""
+    if not resume_text:
         try:
             resume_text = await asyncio.to_thread(extract_resume_text, config.RESUME_FILE_PATH)
         except Exception:
             pass
 
     parsers, hh_kw, fp_kw, city = await asyncio.to_thread(get_parsers_for_profile, user, repo)
-    logger.info(f"👤 [{chat_id}] Поиск для '{user['profession']}' в г. {city} (HH: {hh_kw})")
+    logger.info(f"👤 [{chat_id}] Поиск для '{user_prof}' в г. {city} (HH: {hh_kw})")
+
+    await update_search_progress(chat_id, f"Сканирую площадки вакансий ({', '.join(parsers.keys())})...")
+
+    evaluated_set = await asyncio.to_thread(get_evaluated_external_ids_set, chat_id)
+
+    user_tasks = []
+    total_raw_across_sources = 0
 
     for source_name, parser in parsers.items():
-        if chat_id in PAUSED_USERS:
-            logger.info(f"⏸ Пропускаем пользователя {chat_id}: ввод настроек.")
-            return
+        if chat_id in PAUSED_USERS or WAKEUP_EVENT.is_set():
+            break
+
+        await update_search_progress(chat_id, f"Загружаю список вакансий с {source_name.upper()}...")
 
         try:
             vacancies = await asyncio.to_thread(parser.fetch_vacancies)
@@ -149,12 +233,24 @@ async def process_user_vacancies(user, repo: VacancyRepository):
             logger.error(f"[{chat_id}] Ошибка парсера {source_name}: {e}")
             continue
 
-        await asyncio.sleep(0.05)
+        raw_count = len(vacancies)
+        total_raw_across_sources += raw_count
 
-        # Отбираем вакансии, которые пользователь еще не оценивал (БЕЗ предварительного сохранения в базу)
-        vacancies_to_process = []
+        cached_reqs_map = await asyncio.to_thread(get_cached_requirements_map, source_name)
+
+        new_for_user = []
+        seen_in_batch = set()
+        skipped_or_filtered_in_source = 0
+
         for v in vacancies:
+            key = (v.source.lower(), str(v.external_id))
+            if key in evaluated_set or key in seen_in_batch:
+                skipped_or_filtered_in_source += 1
+                continue
+            seen_in_batch.add(key)
+
             v_city = getattr(v, "city", None) or city
+            reqs = v.requirements or cached_reqs_map.get(str(v.external_id), "")
             raw_vac = RawVacancy(
                 source=v.source,
                 external_id=v.external_id,
@@ -162,108 +258,193 @@ async def process_user_vacancies(user, repo: VacancyRepository):
                 url=v.url,
                 company=v.company,
                 salary=v.salary,
-                requirements=v.requirements,
+                requirements=reqs,
                 city=v_city,
             )
-            has_evaluated = await asyncio.to_thread(
-                repo.has_user_evaluated_by_external, chat_id, v.source, v.external_id
-            )
-            if not has_evaluated:
-                vacancies_to_process.append((raw_vac, v))
 
-        logger.info(
-            f"👤 [{chat_id}] {source_name}: получено {len(vacancies)} вакансий, новых для оценки: {len(vacancies_to_process)}"
-        )
-
-        for raw_vac, v in vacancies_to_process:
-            if chat_id in PAUSED_USERS:
-                return
-
-            await asyncio.sleep(0.05)
-
-            # Сохраняем в общий каталог vacancies
-            vac_id, is_globally_new = await asyncio.to_thread(repo.save_raw_vacancy, raw_vac)
-
-            # Если требований нет или они слишком короткие — загружаем полную страницу
-            needs_details = not raw_vac.requirements or len(raw_vac.requirements.strip()) < 40
-            if hasattr(parser, "fetch_full_details") and (is_globally_new or needs_details):
-                try:
-                    details = await asyncio.to_thread(parser.fetch_full_details, v.url)
-                    if details.get("company"):
-                        raw_vac.company = details["company"]
-                    if details.get("salary"):
-                        raw_vac.salary = details["salary"]
-                    if details.get("description"):
-                        raw_vac.requirements = details["description"]
-                    if details.get("city"):
-                        raw_vac.city = details["city"]
-
-                    await asyncio.to_thread(repo.update_details, raw_vac)
-                except Exception as e:
-                    logger.warning("Не удалось дозапросить детали: %s", e)
-
-            # Фильтрация по городу
-            if not is_city_suitable(raw_vac.city, user_city, raw_vac.title, raw_vac.requirements):
-                await asyncio.to_thread(
-                    repo.save_user_match, chat_id, vac_id, 0, "ДРУГОЙ ГОРОД", f"Город вакансии: {raw_vac.city}"
-                )
-                continue
-
-            # Оценка соответствия резюме
             if resume_text:
-                match_res = await asyncio.to_thread(
-                    try_match_resume, raw_vac.title, raw_vac.company, raw_vac.requirements, resume_text
-                )
-
-                # При временной перегрузке API не фиксируем 0%
-                if match_res and match_res.percentage == -1:
-                    logger.warning(f"Пропуск сохранения для {v.title}: API перегружен, оценка отложена.")
+                pre_res = quick_pre_filter(resume_text, raw_vac.title, raw_vac.requirements, user_prof)
+                if pre_res is not None:
+                    vac_id, _ = await asyncio.to_thread(repo.save_raw_vacancy, raw_vac)
+                    await asyncio.to_thread(
+                        repo.save_user_match,
+                        chat_id,
+                        vac_id,
+                        pre_res.percentage,
+                        pre_res.status,
+                        pre_res.missing_skills,
+                    )
+                    skipped_or_filtered_in_source += 1
                     continue
 
-                score = match_res.percentage if match_res else 0
-                status = match_res.status if match_res else "НЕ ОЦЕНЕНО"
-                missing = match_res.missing_skills if match_res else ""
-                is_match = match_res.is_match if match_res else False
-            else:
-                score = 50
-                status = "БЕЗ РЕЗЮМЕ"
-                missing = "Резюме не загружено в настройках"
-                is_match = True
+            new_for_user.append((raw_vac, v, parser))
 
-            await asyncio.to_thread(repo.save_user_match, chat_id, vac_id, score, status, missing)
+        await update_search_progress(
+            chat_id,
+            stage=f"Обработан список {source_name.upper()}: получено {raw_count} вак.",
+            source_fetched=(source_name, raw_count),
+            base_inspected_add=skipped_or_filtered_in_source,
+            rejected_delta=skipped_or_filtered_in_source,
+        )
 
-            reason_log = f" ({missing})" if not is_match else ""
-            logger.info(f"[{chat_id}][{v.source}] {v.title} — {score}%{reason_log}")
+        logger.info(
+            f"👤 [{chat_id}] {source_name}: всего просмотрено в выдаче {raw_count}, "
+            f"отсеяно на старте/кэшем: {skipped_or_filtered_in_source}, в очередь к LLM: {len(new_for_user)}"
+        )
+        user_tasks.extend(new_for_user)
+        await asyncio.sleep(0.02)
 
-            if is_match:
-                logger.info(f"⚡ Подходит пользователю {chat_id}! Отправляю уведомление...")
-                await notify_new_vacancy(chat_id)
-                await auto_update_current_screen(chat_id)
+    logger.info(
+        f"📊 [{chat_id}] Суммарно получено за обращение к HH и Farpost: {total_raw_across_sources} вак. "
+        f"(новых для глубокой оценки LLM: {len(user_tasks)})"
+    )
+    return user_tasks
 
-            await asyncio.sleep(0.1)
+
+async def evaluate_single_vacancy(
+    user,
+    raw_vac,
+    v,
+    parser,
+    repo: VacancyRepository,
+    curr_idx: int = 1,
+    total_count: int = 1,
+):
+    """Оценивает вакансию и обновляет процент завершения в системном сообщении."""
+    chat_id = user["chat_id"]
+    if chat_id in PAUSED_USERS:
+        return
+
+    user_city = user.get("city") or ""
+    user_prof = user.get("profession") or ""
+    resume_text = user.get("resume_text") or ""
+
+    if not resume_text:
+        try:
+            resume_text = await asyncio.to_thread(extract_resume_text, config.RESUME_FILE_PATH)
+        except Exception:
+            pass
+
+    await update_search_progress(
+        chat_id,
+        stage=f"ИИ-анализ вакансий ({v.source.upper()})",
+        current=curr_idx,
+        total=total_count,
+        current_title=raw_vac.title,
+    )
+
+    vac_id, is_globally_new = await asyncio.to_thread(repo.save_raw_vacancy, raw_vac)
+
+    needs_details = not raw_vac.requirements or len(raw_vac.requirements.strip()) < 40
+    if hasattr(parser, "fetch_full_details") and (is_globally_new or needs_details):
+        try:
+            details = await asyncio.to_thread(parser.fetch_full_details, v.url)
+            if details.get("company"):
+                raw_vac.company = details["company"]
+            if details.get("salary"):
+                raw_vac.salary = details["salary"]
+            if details.get("description"):
+                raw_vac.requirements = details["description"]
+            if details.get("city"):
+                raw_vac.city = details["city"]
+            if details.get("key_skills"):
+                raw_vac.requirements += f"\n\nКлючевые навыки: {details['key_skills']}"
+
+            await asyncio.to_thread(repo.update_details, raw_vac)
+        except Exception as e:
+            logger.warning("Не удалось дозапросить детали (%s): %s", v.url, e)
+
+    if not is_city_suitable(raw_vac.city, user_city, raw_vac.title, raw_vac.requirements):
+        await asyncio.to_thread(
+            repo.save_user_match, chat_id, vac_id, 0, "ДРУГОЙ ГОРОД", f"Город вакансии: {raw_vac.city}"
+        )
+        await update_search_progress(
+            chat_id,
+            stage=f"Отсеяно по городу ({raw_vac.city})",
+            current=curr_idx,
+            total=total_count,
+            rejected_delta=1,
+        )
+        return
+
+    if resume_text:
+        match_res = await asyncio.to_thread(
+            try_match_resume, raw_vac.title, raw_vac.company, raw_vac.requirements, resume_text, user_prof
+        )
+
+        if match_res and match_res.percentage == -1:
+            logger.warning(f"Пропуск сохранения для '{v.title}': API перегружен, оценка отложена.")
+            return
+
+        score = match_res.percentage if match_res else 0
+        status = match_res.status if match_res else "НЕ ОЦЕНЕНО"
+        missing = match_res.missing_skills if match_res else ""
+        is_match = match_res.is_match if match_res else False
+    else:
+        score = 50
+        status = "БЕЗ РЕЗЮМЕ"
+        missing = "Резюме не загружено в настройках"
+        is_match = True
+
+    await asyncio.to_thread(repo.save_user_match, chat_id, vac_id, score, status, missing)
+
+    reason_log = f" ({missing})" if not is_match else ""
+    logger.info(f"[{chat_id}][{v.source}] {v.title} — {score}%{reason_log}")
+
+    if is_match:
+        logger.info(f"⚡ Подходит пользователю {chat_id}! Добавляю кнопку 'К новым вакансиям'...")
+        await update_search_progress(
+            chat_id,
+            stage=f"Найдена подходящая вакансия ({score}%)",
+            current=curr_idx,
+            total=total_count,
+            current_title=raw_vac.title,
+            matched_delta=1,
+        )
+        await notify_new_vacancy(chat_id)
+    else:
+        await update_search_progress(
+            chat_id,
+            stage=f"ИИ-анализ вакансий ({v.source.upper()})",
+            current=curr_idx,
+            total=total_count,
+            current_title=raw_vac.title,
+            rejected_delta=1,
+        )
 
 
 async def monitoring_worker():
     repo = VacancyRepository()
-    logger.info(f"Многопользовательский мониторинг запущен. Интервал: {config.CHECK_INTERVAL_SECONDS} сек.")
+    logger.info(f"Персональный мониторинг запущен для ID {TARGET_USER_ID}. Интервал: {config.CHECK_INTERVAL_SECONDS} сек.")
 
     while True:
         WAKEUP_EVENT.clear()
         start_time = time.time()
 
         try:
-            users = await asyncio.to_thread(get_all_active_users)
-            if not users:
-                logger.info("Нет активных пользователей с заполненной профессией. Ожидание регистрации...")
+            user = await asyncio.to_thread(get_target_user_profile)
+            if not user:
+                logger.info(f"Профиль пользователя {TARGET_USER_ID} не найден или не указана профессия.")
             else:
-                # Конкурентная обработка пользователей без блокировки бота
-                sem = asyncio.Semaphore(2)
+                uid = user["chat_id"]
+                tasks = await collect_user_vacancies(user, repo)
+                total_tasks = len(tasks)
 
-                async def process_with_limit(u):
-                    async with sem:
-                        await process_user_vacancies(u, repo)
+                for idx, (raw_vac, v, parser) in enumerate(tasks, start=1):
+                    if WAKEUP_EVENT.is_set() or uid in PAUSED_USERS:
+                        break
+                    await evaluate_single_vacancy(
+                        user,
+                        raw_vac,
+                        v,
+                        parser,
+                        repo,
+                        curr_idx=idx,
+                        total_count=total_tasks,
+                    )
+                    await asyncio.sleep(0.05)
 
-                await asyncio.gather(*(process_with_limit(u) for u in users), return_exceptions=True)
+                await finish_search_progress(uid)
 
         except Exception as e:
             logger.error(f"Ошибка в цикле мониторинга: {e}", exc_info=True)
