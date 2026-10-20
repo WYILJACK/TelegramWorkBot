@@ -462,7 +462,7 @@ async def monitoring_worker():
 
         # Цикл ожидания с живым обновлением таймера обратного отсчёта каждые 5 секунд
         while time.time() < next_search_ts and not WAKEUP_EVENT.is_set():
-            wait_chunk = min(5.0, max(0.1, next_search_ts - time.time()))
+            wait_chunk = min(1.0, max(0.1, next_search_ts - time.time()))
             try:
                 await asyncio.wait_for(WAKEUP_EVENT.wait(), timeout=wait_chunk)
                 logger.info("⚡ Получен сигнал пробуждения (изменение настроек)!")
