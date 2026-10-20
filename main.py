@@ -14,7 +14,7 @@ from bot import (
     dp,
     finish_search_progress,
     init_user_scan_stats,
-    notify_new_vacancy,
+    refresh_waiting_timer,
     update_search_progress,
 )
 from db.repository import RawVacancy, VacancyRepository, init_db
@@ -31,12 +31,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("main")
 
-# Строгая привязка к вашему Telegram ID
 TARGET_USER_ID = 8113972122
 
 
 def get_target_user_profile():
-    """Возвращает профиль только вашего пользователя (8113972122)."""
+    """Возвращает профиль целевого пользователя (8113972122)."""
     try:
         with psycopg.connect(config.DATABASE_URL) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -56,7 +55,7 @@ def get_target_user_profile():
 
 
 def get_evaluated_external_ids_set(user_id: int) -> set[tuple[str, str]]:
-    """Загружает все уже оцененные вакансии пользователя ОДНИМ SQL-запросом."""
+    """Загружает все уже оцененные вакансии пользователя одним SQL-запросом."""
     try:
         with psycopg.connect(config.DATABASE_URL) as conn:
             with conn.cursor() as cur:
@@ -192,10 +191,7 @@ def try_match_resume(
 
 
 async def collect_user_vacancies(user, repo: VacancyRepository):
-    """
-    Собирает вакансии со всех площадок для вашего профиля, считает суммарное число
-    просмотренных объявлений и обновляет информационное сообщение с процентом завершения.
-    """
+    """Собирает только новые вакансии для глубокой оценки языковой моделью (LLM)."""
     chat_id = user["chat_id"]
     if chat_id in PAUSED_USERS:
         logger.info(f"⏸ Пропускаем сбор для пользователя {chat_id}: ввод настроек.")
@@ -225,7 +221,7 @@ async def collect_user_vacancies(user, repo: VacancyRepository):
         if chat_id in PAUSED_USERS or WAKEUP_EVENT.is_set():
             break
 
-        await update_search_progress(chat_id, f"Загружаю список вакансий с {source_name.upper()}...")
+        await update_search_progress(chat_id, f"Проверяю новые вакансии на {source_name.upper()}...")
 
         try:
             vacancies = await asyncio.to_thread(parser.fetch_vacancies)
@@ -240,12 +236,12 @@ async def collect_user_vacancies(user, repo: VacancyRepository):
 
         new_for_user = []
         seen_in_batch = set()
-        skipped_or_filtered_in_source = 0
+        skipped_cached = 0
 
         for v in vacancies:
             key = (v.source.lower(), str(v.external_id))
             if key in evaluated_set or key in seen_in_batch:
-                skipped_or_filtered_in_source += 1
+                skipped_cached += 1
                 continue
             seen_in_batch.add(key)
 
@@ -274,22 +270,20 @@ async def collect_user_vacancies(user, repo: VacancyRepository):
                         pre_res.status,
                         pre_res.missing_skills,
                     )
-                    skipped_or_filtered_in_source += 1
+                    skipped_cached += 1
                     continue
 
             new_for_user.append((raw_vac, v, parser))
 
         await update_search_progress(
             chat_id,
-            stage=f"Обработан список {source_name.upper()}: получено {raw_count} вак.",
-            source_fetched=(source_name, raw_count),
-            base_inspected_add=skipped_or_filtered_in_source,
-            rejected_delta=skipped_or_filtered_in_source,
+            stage=f"{source_name.upper()}: новых для оценки ИИ — {len(new_for_user)} вак.",
+            source_llm_queued=(source_name, len(new_for_user)),
         )
 
         logger.info(
             f"👤 [{chat_id}] {source_name}: всего просмотрено в выдаче {raw_count}, "
-            f"отсеяно на старте/кэшем: {skipped_or_filtered_in_source}, в очередь к LLM: {len(new_for_user)}"
+            f"уже в базе (кэш): {skipped_cached}, новых в очередь к LLM: {len(new_for_user)}"
         )
         user_tasks.extend(new_for_user)
         await asyncio.sleep(0.02)
@@ -310,7 +304,7 @@ async def evaluate_single_vacancy(
     curr_idx: int = 1,
     total_count: int = 1,
 ):
-    """Оценивает вакансию и обновляет процент завершения в системном сообщении."""
+    """Оценивает вакансию через LLM и обновляет прогресс-бар."""
     chat_id = user["chat_id"]
     if chat_id in PAUSED_USERS:
         return
@@ -328,7 +322,7 @@ async def evaluate_single_vacancy(
     await update_search_progress(
         chat_id,
         stage=f"ИИ-анализ вакансий ({v.source.upper()})",
-        current=curr_idx,
+        current=curr_idx - 1,
         total=total_count,
         current_title=raw_vac.title,
     )
@@ -401,7 +395,6 @@ async def evaluate_single_vacancy(
             current_title=raw_vac.title,
             matched_delta=1,
         )
-        await notify_new_vacancy(chat_id)
     else:
         await update_search_progress(
             chat_id,
@@ -444,20 +437,28 @@ async def monitoring_worker():
                     )
                     await asyncio.sleep(0.05)
 
-                await finish_search_progress(uid)
+                elapsed = time.time() - start_time
+                sleep_time = max(0, config.CHECK_INTERVAL_SECONDS - elapsed)
+                next_search_ts = time.time() + sleep_time
+
+                await finish_search_progress(uid, next_search_ts=next_search_ts)
 
         except Exception as e:
             logger.error(f"Ошибка в цикле мониторинга: {e}", exc_info=True)
 
         elapsed = time.time() - start_time
         sleep_time = max(0, config.CHECK_INTERVAL_SECONDS - elapsed)
+        next_search_ts = time.time() + sleep_time
         logger.info(f"Цикл завершён за {elapsed:.1f} сек, ожидание {sleep_time:.1f} сек...")
 
-        try:
-            await asyncio.wait_for(WAKEUP_EVENT.wait(), timeout=sleep_time)
-            logger.info("⚡ Получен сигнал пробуждения (изменение настроек)!")
-        except asyncio.TimeoutError:
-            pass
+        while time.time() < next_search_ts and not WAKEUP_EVENT.is_set():
+            wait_chunk = min(5.0, max(0.1, next_search_ts - time.time()))
+            try:
+                await asyncio.wait_for(WAKEUP_EVENT.wait(), timeout=wait_chunk)
+                logger.info("⚡ Получен сигнал пробуждения (изменение настроек)!")
+                break
+            except asyncio.TimeoutError:
+                await refresh_waiting_timer(TARGET_USER_ID, next_search_ts)
 
 
 async def main():
