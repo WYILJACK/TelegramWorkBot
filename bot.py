@@ -36,14 +36,21 @@ logger = logging.getLogger("telegram_bot")
 session = AiohttpSession(proxy=config.TELEGRAM_PROXY, timeout=60) if config.TELEGRAM_PROXY else AiohttpSession(timeout=60)
 bot = Bot(token=config.TELEGRAM_BOT_TOKEN, session=session)
 dp = Dispatcher()
+
+# Персональный фильтр доступа только для вашего Telegram ID
+ALLOWED_USER_ID = 8113972122
+dp.message.filter(F.from_user.id == ALLOWED_USER_ID)
+dp.callback_query.filter(F.from_user.id == ALLOWED_USER_ID)
+
 repo = VacancyRepository()
 
-# ID временных сервисных сообщений
+# ID временных сервисных экранов (удаляются при переключении окон)
 SETTINGS_MESSAGES: dict[int, int] = {}
 ARCHIVE_SCREENS: dict[int, int] = {}
 PROGRESS_MESSAGES: dict[int, int] = {}
+EMPTY_NOTICE_MESSAGES: dict[int, int] = {}
 
-# Связка (user_id, vacancy_id) -> message_id карточки в чате
+# Связка (user_id, vacancy_id) -> message_id постоянной карточки вакансии в чате
 VACANCY_CHAT_MESSAGES: dict[tuple[int, int], int] = {}
 CURRENT_VACANCY_ID: dict[int, int] = {}
 ACTIVE_REPLY_KB: dict[int, str] = {}
@@ -104,7 +111,6 @@ class FarpostTokenFSM(StatesGroup):
 
 # ==================== Унифицированная работа с БД ====================
 def _db_execute(query: str, params: tuple = (), fetch: str = "none", dict_cursor: bool = False):
-    """Единый хелпер для SQL-запросов без дублирования контекстных менеджеров."""
     row_f = dict_row if dict_cursor else None
     with psycopg.connect(config.DATABASE_URL) as conn:
         with conn.cursor(row_factory=row_f) as cur:
@@ -238,6 +244,12 @@ async def delete_tracked_message(store: dict[int, int], chat_id: int):
             pass
 
 
+async def cleanup_status_messages(chat_id: int):
+    """Удаляет все информационные окна завершения процесса и отсутствия новых вакансий."""
+    await delete_tracked_message(PROGRESS_MESSAGES, chat_id)
+    await delete_tracked_message(EMPTY_NOTICE_MESSAGES, chat_id)
+
+
 async def _auto_delete_notice(chat_id: int, message_id: int, delay: float = 3.0):
     await asyncio.sleep(delay)
     try:
@@ -246,7 +258,7 @@ async def _auto_delete_notice(chat_id: int, message_id: int, delay: float = 3.0)
         pass
 
 
-# ==================== Системное сообщение о процессе поиска ====================
+# ==================== Системное сообщение о процессе поиска и таймер ====================
 def _build_progress_bar(current: int, total: int, width: int = 10) -> str:
     if total <= 0:
         return "░" * width
@@ -257,8 +269,16 @@ def _build_progress_bar(current: int, total: int, width: int = 10) -> str:
 
 def _format_sources_breakdown(sources_dict: dict[str, int]) -> str:
     if not sources_dict:
-        return "подключение..."
+        return "FARPOST: 0, HH: 0"
     return ", ".join(f"{src.upper()}: {cnt}" for src, cnt in sources_dict.items())
+
+
+def _format_countdown(next_search_ts: float) -> str:
+    if not next_search_ts or next_search_ts <= 0:
+        return "скоро..."
+    remaining = max(0, int(round(next_search_ts - time.time())))
+    mins, secs = divmod(remaining, 60)
+    return f"{mins:02d}:{secs:02d}"
 
 
 def init_user_scan_stats(chat_id: int):
@@ -266,17 +286,14 @@ def init_user_scan_stats(chat_id: int):
         "active": True,
         "frame": 0,
         "stage": "Подключение к hh.ru и farpost.ru...",
-        "total_fetched": 0,
-        "sources_breakdown": {},
-        "base_inspected": 0,
-        "inspected_total": 0,
-        "rejected_total": 0,
+        "llm_sources_queued": {},     # Новых вакансий, переданных в LLM по источникам
+        "llm_sources_done": {},       # Фактически обработано LLM по источникам
         "matched": 0,
-        "current": 0,
-        "total": 0,
+        "current": 0,                 # Сколько вакансий уже обработано LLM за цикл
+        "total": 0,                   # Сколько всего новых вакансий в очереди к LLM
         "current_title": "",
         "last_edit": 0.0,
-        "started_at": time.strftime("%H:%M:%S"),
+        "next_search_ts": 0.0,
     }
 
 
@@ -287,34 +304,27 @@ def build_progress_message_content(chat_id: int, unviewed_count: int = 0) -> tup
     if is_active:
         spinner = SPINNER_FRAMES[prog.get("frame", 0) % len(SPINNER_FRAMES)]
         stage = prog.get("stage", "Поиск и фильтрация вакансий...")
-        total_fetched = prog.get("total_fetched", 0)
-        sources_str = _format_sources_breakdown(prog.get("sources_breakdown", {}))
-        inspected_total = prog.get("inspected_total", 0)
         current = prog.get("current", 0)
         total = prog.get("total", 0)
         vac_title = prog.get("current_title", "")
+        llm_queued_dict = prog.get("llm_sources_queued", {})
+        sources_str = _format_sources_breakdown(llm_queued_dict)
 
         if total > 0:
             pct = int(round((current / total) * 100))
             bar = _build_progress_bar(current, total)
-        elif total_fetched > 0:
-            pct = int(round((inspected_total / total_fetched) * 100))
-            bar = _build_progress_bar(inspected_total, total_fetched)
         else:
             pct = 0
             bar = _build_progress_bar(0, 10)
 
         lines = [
             f"{spinner} <b>Ведётся поиск и анализ вакансий...</b>",
-            f"📊 <b>Рассмотрение найденных вакансий завершено на: {pct}%</b>",
+            f"📊 <b>Рассмотрение новых вакансий завершено на: {pct}%</b>",
             f"<code>[{bar}] {pct}%</code>",
             f"📡 <b>Этап:</b> {html.escape(stage)}",
+            f"🧠 <b>Обработано языковой моделью:</b> <b>{current} из {total}</b> вак. ({html.escape(sources_str)})",
         ]
-        if total_fetched > 0:
-            lines.append(
-                f"🗂 <b>Просмотрено за обращение к площадкам:</b> <b>{inspected_total} из {total_fetched}</b> вак. "
-                f"({html.escape(sources_str)})"
-            )
+
         if vac_title:
             short_title = vac_title[:55] + ("..." if len(vac_title) > 55 else "")
             lines.append(f"🔎 <b>Проверяется:</b> <i>{html.escape(short_title)}</i>")
@@ -326,18 +336,23 @@ def build_progress_message_content(chat_id: int, unviewed_count: int = 0) -> tup
             lines.append("\n<i>Как только появится подходящая вакансия, здесь появится кнопка перехода.</i>")
     else:
         stats = LAST_SCAN_STATS.get(chat_id, {})
-        total_fetched = stats.get("total_fetched", 0)
-        sources_str = _format_sources_breakdown(stats.get("sources_breakdown", {}))
+        llm_processed = stats.get("llm_processed", 0)
+        sources_str = _format_sources_breakdown(stats.get("llm_sources_breakdown", {}))
+        next_ts = stats.get("next_search_ts", 0.0)
+        countdown_str = _format_countdown(next_ts)
         bar = _build_progress_bar(10, 10)
 
         lines = [
+            "🎉 <b>Вы просмотрели все вакансии, которые были найдены на данный момент!</b>\n"
+            if unviewed_count == 0
+            else "",
             "✅ <b>Процесс рассмотрения найденных вакансий завершён на 100%!</b>",
             f"<code>[{bar}] 100%</code>",
+            f"🧠 <b>Обработано языковой моделью за обращение:</b> <b>{llm_processed}</b> вак. ({html.escape(sources_str)})",
+            f"⏳ <b>До следующего поиска осталось:</b> <code>{countdown_str}</code>",
         ]
-        if total_fetched > 0:
-            lines.append(
-                f"🗂 <b>Всего просмотрено ботом за обращение:</b> <b>{total_fetched}</b> вак. ({html.escape(sources_str)})"
-            )
+        lines = [line for line in lines if line]
+
         if unviewed_count > 0:
             lines.append(f"\n🔔 <b>Доступно новых вакансий для рассмотрения: {unviewed_count}</b>")
             lines.append("<i>Нажмите кнопку ниже, чтобы ознакомиться с новыми вакансиями:</i>")
@@ -357,9 +372,9 @@ def build_progress_message_content(chat_id: int, unviewed_count: int = 0) -> tup
 
 
 async def _render_or_send_progress(chat_id: int, force_send: bool = False, immediate: bool = False):
-    """Единая функция отрисовки/обновления системного сообщения о поиске."""
+    """Отрисовывает или обновляет единственное окно статуса без дублирования сообщений."""
     user_mode = USER_STATE.get(chat_id, {}).get("tab")
-    if user_mode == "settings" and not force_send:
+    if user_mode in ("settings", "viewed", "favorites") and not force_send:
         return
 
     now = time.time()
@@ -369,7 +384,7 @@ async def _render_or_send_progress(chat_id: int, force_send: bool = False, immed
     msg_id = PROGRESS_MESSAGES.get(chat_id)
 
     if not msg_id:
-        if force_send or (user_mode != "reading_new" and (unviewed_count == 0 or immediate)):
+        if force_send or (user_mode not in ("reading_new", "settings", "viewed", "favorites") and (unviewed_count == 0 or immediate)):
             try:
                 sent = await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
                 PROGRESS_MESSAGES[chat_id] = sent.message_id
@@ -397,8 +412,8 @@ async def update_search_progress(
     current_title: str | None = None,
     matched_delta: int = 0,
     rejected_delta: int = 0,
-    source_fetched: tuple[str, int] | None = None,
-    base_inspected_add: int = 0,
+    source_llm_queued: tuple[str, int] | None = None,
+    source_llm_done: str | None = None,
     force_send: bool = False,
 ):
     if chat_id in PAUSED_USERS:
@@ -411,50 +426,59 @@ async def update_search_progress(
     prog["stage"] = stage
     prog["frame"] = prog.get("frame", 0) + 1
 
-    if source_fetched is not None:
-        src_name, src_count = source_fetched
-        prog["sources_breakdown"][src_name] = src_count
-        prog["total_fetched"] = sum(prog["sources_breakdown"].values())
+    if source_llm_queued is not None:
+        src_name, llm_cnt = source_llm_queued
+        prog["llm_sources_queued"][src_name] = llm_cnt
+        prog["llm_sources_done"].setdefault(src_name, 0)
+        prog["total"] = sum(prog["llm_sources_queued"].values())
 
-    if base_inspected_add > 0:
-        prog["base_inspected"] = prog.get("base_inspected", 0) + base_inspected_add
-        prog["inspected_total"] = prog["base_inspected"] + prog.get("current", 0)
+    if source_llm_done is not None:
+        prog["llm_sources_done"][source_llm_done] = prog["llm_sources_done"].get(source_llm_done, 0) + 1
 
     if current is not None:
         prog["current"] = current
-        prog["inspected_total"] = min(
-            prog.get("total_fetched", current),
-            prog.get("base_inspected", 0) + current,
-        )
-
     if total is not None:
         prog["total"] = total
     if current_title is not None:
         prog["current_title"] = current_title
     if matched_delta > 0:
         prog["matched"] = prog.get("matched", 0) + matched_delta
-    if rejected_delta > 0:
-        prog["rejected_total"] = prog.get("rejected_total", 0) + rejected_delta
 
     await _render_or_send_progress(chat_id, force_send=force_send, immediate=(matched_delta > 0))
 
 
-async def finish_search_progress(chat_id: int):
+async def finish_search_progress(chat_id: int, next_search_ts: float = 0.0):
     prog = SEARCH_PROGRESS.get(chat_id)
     if prog:
         prog["active"] = False
-        total_fetched = prog.get("total_fetched", 0)
-        matched = prog.get("matched", 0)
+        prog["next_search_ts"] = next_search_ts
+        llm_done_dict = dict(prog.get("llm_sources_done", {}))
+        for src in prog.get("llm_sources_queued", {}):
+            llm_done_dict.setdefault(src, 0)
+
+        llm_processed_total = prog.get("current", 0)
         LAST_SCAN_STATS[chat_id] = {
-            "total_fetched": total_fetched,
-            "sources_breakdown": dict(prog.get("sources_breakdown", {})),
-            "inspected_total": total_fetched,
-            "rejected_total": max(0, total_fetched - matched),
-            "matched": matched,
+            "llm_processed": llm_processed_total,
+            "llm_sources_breakdown": llm_done_dict,
+            "matched": prog.get("matched", 0),
+            "next_search_ts": next_search_ts,
             "finished_at": time.strftime("%H:%M:%S"),
         }
     if chat_id in PROGRESS_MESSAGES:
         await _render_or_send_progress(chat_id, immediate=True)
+
+
+async def refresh_waiting_timer(chat_id: int, next_search_ts: float):
+    """Плавно обновляет таймер обратного отсчёта в существующем окне ожидания."""
+    if chat_id in PAUSED_USERS or chat_id not in PROGRESS_MESSAGES:
+        return
+    user_mode = USER_STATE.get(chat_id, {}).get("tab")
+    if user_mode in ("settings", "viewed", "favorites", "reading_new"):
+        return
+
+    if chat_id in LAST_SCAN_STATS:
+        LAST_SCAN_STATS[chat_id]["next_search_ts"] = next_search_ts
+    await _render_or_send_progress(chat_id, immediate=True)
 
 
 async def notify_new_vacancy(chat_id: int):
@@ -467,7 +491,6 @@ async def notify_new_vacancy(chat_id: int):
 
 
 async def auto_update_current_screen(chat_id: int, force_if_empty: bool = False):
-    """Заглушка для обратной совместимости с импортом в main.py (не дублирует запросы)."""
     return
 
 
@@ -539,10 +562,11 @@ async def send_next_new_vacancy(chat_id: int):
     if chat_id in PAUSED_USERS:
         resume_user_search(chat_id)
 
+    # Очищаем все временные окна (архив, настройки и предыдущие сообщения о завершении поиска)
     await delete_tracked_message(ARCHIVE_SCREENS, chat_id)
-    await delete_tracked_message(PROGRESS_MESSAGES, chat_id)
+    await delete_tracked_message(SETTINGS_MESSAGES, chat_id)
+    await cleanup_status_messages(chat_id)
 
-    # Убираем кнопку "Следующая вакансия" с предыдущей карточки в чате
     prev_vac_id = CURRENT_VACANCY_ID.get(chat_id)
     if prev_vac_id:
         prev_msg_id = VACANCY_CHAT_MESSAGES.get((chat_id, prev_vac_id))
@@ -559,13 +583,16 @@ async def send_next_new_vacancy(chat_id: int):
 
     if not vacancies:
         USER_STATE[chat_id] = {"tab": "waiting_new"}
-        ACTIVE_REPLY_KB[chat_id] = "vacancy"
-        await bot.send_message(
-            chat_id=chat_id,
-            text="🎉 <b>Вы просмотрели все вакансии, которые были найдены на данный момент!</b>",
-            reply_markup=VACANCY_REPLY_KEYBOARD,
-            parse_mode="HTML",
-        )
+        if ACTIVE_REPLY_KB.get(chat_id) != "vacancy":
+            sent_kb = await bot.send_message(
+                chat_id=chat_id,
+                text="📬 <b>Нижняя панель управления активирована.</b>",
+                reply_markup=VACANCY_REPLY_KEYBOARD,
+                parse_mode="HTML",
+            )
+            ACTIVE_REPLY_KB[chat_id] = "vacancy"
+            asyncio.create_task(_auto_delete_notice(chat_id, sent_kb.message_id, delay=1.5))
+
         await _render_or_send_progress(chat_id, force_send=True)
         return
 
@@ -596,7 +623,6 @@ async def send_next_new_vacancy(chat_id: int):
 
 
 async def _refresh_card_markup(chat_id: int, vac_id: int, fallback_msg: types.Message | None = None):
-    """Синхронно обновляет инлайн-кнопки карточки в чате."""
     v = await asyncio.to_thread(get_single_user_vacancy, chat_id, vac_id)
     if not v:
         return
@@ -619,7 +645,6 @@ async def _refresh_card_markup(chat_id: int, vac_id: int, fallback_msg: types.Me
 
 
 async def _enqueue_application(chat_id: int, vac_id: int) -> tuple[bool, str]:
-    """Единая логика проверки сессии и постановки отклика в очередь (без дублирования)."""
     v = await asyncio.to_thread(get_single_user_vacancy, chat_id, vac_id)
     if not v:
         return False, "Вакансия не найдена."
@@ -662,7 +687,6 @@ async def on_reply_next_vacancy(message: types.Message, state: FSMContext):
         await message.delete()
     except Exception:
         pass
-    await delete_tracked_message(SETTINGS_MESSAGES, message.chat.id)
     await send_next_new_vacancy(message.chat.id)
 
 
@@ -754,6 +778,7 @@ async def on_go_to_new_vacancies(callback: types.CallbackQuery, state: FSMContex
 
     SETTINGS_MESSAGES.pop(chat_id, None)
     PROGRESS_MESSAGES.pop(chat_id, None)
+    await cleanup_status_messages(chat_id)
     await delete_tracked_message(ARCHIVE_SCREENS, chat_id)
     await send_next_new_vacancy(chat_id)
 
@@ -883,7 +908,10 @@ async def show_archive_tab(chat_id: int, tab: str, index: int = 0, is_edit: bool
     if chat_id in PAUSED_USERS:
         resume_user_search(chat_id)
 
+    # Удаляем окна настроек и завершения поиска при переходе в Архив / Избранное
     await delete_tracked_message(SETTINGS_MESSAGES, chat_id)
+    await cleanup_status_messages(chat_id)
+
     USER_STATE[chat_id] = {"tab": tab, "index": index}
     user = await asyncio.to_thread(get_user_profile, chat_id)
     min_sal = user.get("min_salary", 0) if user else 0
@@ -957,7 +985,10 @@ def render_settings_screen(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def show_or_update_settings_message(chat_id: int, text: str, kb: InlineKeyboardMarkup):
+    # Удаляем окна архива и статуса поиска при открытии настроек
     await delete_tracked_message(ARCHIVE_SCREENS, chat_id)
+    await cleanup_status_messages(chat_id)
+
     msg_id = SETTINGS_MESSAGES.get(chat_id)
     if msg_id:
         try:
@@ -1181,7 +1212,20 @@ async def process_resume_upload(message: types.Message, state: FSMContext):
                 resume_text = "\n".join(p.extract_text() or "" for p in reader.pages)
             elif "word" in mime or fname.endswith(".docx"):
                 docx_file = docx.Document(raw_bytes)
-                resume_text = "\n".join(p.text for p in docx_file.paragraphs if p.text)
+                parts = [p.text.strip() for p in docx_file.paragraphs if p.text and p.text.strip()]
+                seen_cells = set()
+                for table in docx_file.tables:
+                    for row in table.rows:
+                        for cell in row.cells:
+                            if id(cell._tc) in seen_cells:
+                                continue
+                            seen_cells.add(id(cell._tc))
+                            cell_text = "\n".join(
+                                p.text.strip() for p in cell.paragraphs if p.text and p.text.strip()
+                            )
+                            if cell_text:
+                                parts.append(cell_text)
+                resume_text = "\n".join(parts)
         except Exception as e:
             await message.answer(f"Не удалось прочитать файл: {e}")
             return
@@ -1357,7 +1401,6 @@ async def menu_new(message: types.Message, state: FSMContext):
         await message.delete()
     except Exception:
         pass
-    await delete_tracked_message(SETTINGS_MESSAGES, message.chat.id)
     await send_next_new_vacancy(message.chat.id)
 
 
