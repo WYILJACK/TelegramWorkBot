@@ -47,8 +47,9 @@ repo = VacancyRepository()
 # ID временных сервисных экранов (удаляются при переключении окон)
 SETTINGS_MESSAGES: dict[int, int] = {}
 ARCHIVE_SCREENS: dict[int, int] = {}
-PROGRESS_MESSAGES: dict[int, int] = {}
-EMPTY_NOTICE_MESSAGES: dict[int, int] = {}
+# Храним список всех ID статусных сообщений пользователя, чтобы ни одно окно не могло «застрять» в чате
+PROGRESS_MESSAGES: dict[int, list[int]] = {}
+PROGRESS_LOCKS: dict[int, asyncio.Lock] = {}
 
 # Связка (user_id, vacancy_id) -> message_id постоянной карточки вакансии в чате
 VACANCY_CHAT_MESSAGES: dict[tuple[int, int], int] = {}
@@ -63,7 +64,7 @@ SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇",
 PAUSED_USERS: set[int] = set()
 WAKEUP_EVENT = asyncio.Event()
 
-# Минималистичная нижняя клавиатура (вместо поля ввода текста)
+# Минималистичная нижняя клавиатура (только 3 кнопки управления вакансией)
 VACANCY_REPLY_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="➡️ Следующая вакансия")],
@@ -75,6 +76,12 @@ VACANCY_REPLY_KEYBOARD = ReplyKeyboardMarkup(
     resize_keyboard=True,
     is_persistent=True,
 )
+
+
+def _get_progress_lock(chat_id: int) -> asyncio.Lock:
+    if chat_id not in PROGRESS_LOCKS:
+        PROGRESS_LOCKS[chat_id] = asyncio.Lock()
+    return PROGRESS_LOCKS[chat_id]
 
 
 class ChangeCityFSM(StatesGroup):
@@ -236,10 +243,20 @@ async def delete_tracked_message(store: dict[int, int], chat_id: int):
             pass
 
 
+async def _delete_all_progress_messages_unlocked(chat_id: int):
+    """Удаляет все зарегистрированные окна ожидания для пользователя (вызывается внутри Lock)."""
+    msg_ids = PROGRESS_MESSAGES.pop(chat_id, [])
+    for mid in msg_ids:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
+
+
 async def cleanup_status_messages(chat_id: int):
-    """Удаляет все информационные окна завершения процесса и отсутствия новых вакансий."""
-    await delete_tracked_message(PROGRESS_MESSAGES, chat_id)
-    await delete_tracked_message(EMPTY_NOTICE_MESSAGES, chat_id)
+    """Потокобезопасно удаляет все окна статуса поиска из чата."""
+    async with _get_progress_lock(chat_id):
+        await _delete_all_progress_messages_unlocked(chat_id)
 
 
 async def _auto_delete_notice(chat_id: int, message_id: int, delay: float = 3.0):
@@ -364,36 +381,66 @@ def build_progress_message_content(chat_id: int, unviewed_count: int = 0) -> tup
 
 
 async def _render_or_send_progress(chat_id: int, force_send: bool = False, immediate: bool = False):
-    """Отрисовывает или обновляет единственное окно статуса без дублирования сообщений."""
-    user_mode = USER_STATE.get(chat_id, {}).get("tab")
-    if user_mode in ("settings", "viewed", "favorites") and not force_send:
-        return
+    """
+    Потокобезопасно отрисовывает или редактирует строго ОДНО окно статуса поиска.
+    Защищено asyncio.Lock от дублирования при одновременных событиях.
+    """
+    async with _get_progress_lock(chat_id):
+        user_mode = USER_STATE.get(chat_id, {}).get("tab")
+        if user_mode in ("settings", "viewed", "favorites", "reading_new") and not force_send:
+            return
 
-    now = time.time()
-    prog = SEARCH_PROGRESS.setdefault(chat_id, {"active": False, "last_edit": 0.0})
-    unviewed_count = await asyncio.to_thread(get_unviewed_count, chat_id)
-    text, kb = build_progress_message_content(chat_id, unviewed_count=unviewed_count)
-    msg_id = PROGRESS_MESSAGES.get(chat_id)
+        now = time.time()
+        prog = SEARCH_PROGRESS.setdefault(chat_id, {"active": False, "last_edit": 0.0})
+        msg_list = PROGRESS_MESSAGES.get(chat_id, [])
 
-    if not msg_id:
+        # Если по какой-то причине в списке больше 1 сообщения — удаляем лишние сразу
+        if len(msg_list) > 1:
+            for extra_id in msg_list[:-1]:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=extra_id)
+                except Exception:
+                    pass
+            msg_list = [msg_list[-1]]
+            PROGRESS_MESSAGES[chat_id] = msg_list
+
+        msg_id = msg_list[0] if msg_list else None
+
+        # Если сообщение уже есть, соблюдаем интервал редактирования 2.5 сек (кроме принудительных событий)
+        if msg_id and not (immediate or force_send or (now - prog.get("last_edit", 0.0) >= 2.5)):
+            return
+
+        unviewed_count = await asyncio.to_thread(get_unviewed_count, chat_id)
+        text, kb = build_progress_message_content(chat_id, unviewed_count=unviewed_count)
+
+        if msg_id:
+            prog["last_edit"] = now
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    text=text,
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
+                return
+            except TelegramBadRequest as e:
+                if "message is not modified" in str(e):
+                    return
+                # Если сообщение устарело или удалено пользователем — принудительно чистим его в Telegram
+                await _delete_all_progress_messages_unlocked(chat_id)
+            except Exception:
+                # При сетевом таймауте НЕ сбрасываем msg_id, чтобы не плодить второе окно!
+                return
+
+        # Если окна ещё нет — создаём единственное окно
         if force_send or (user_mode not in ("reading_new", "settings", "viewed", "favorites") and (unviewed_count == 0 or immediate)):
             try:
                 sent = await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
-                PROGRESS_MESSAGES[chat_id] = sent.message_id
+                PROGRESS_MESSAGES[chat_id] = [sent.message_id]
                 prog["last_edit"] = now
             except Exception:
                 pass
-        return
-
-    if immediate or force_send or (now - prog.get("last_edit", 0.0) >= 2.5):
-        prog["last_edit"] = now
-        try:
-            await bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=text, reply_markup=kb, parse_mode="HTML")
-        except TelegramBadRequest as e:
-            if "message is not modified" not in str(e):
-                PROGRESS_MESSAGES.pop(chat_id, None)
-        except Exception:
-            pass
 
 
 async def update_search_progress(
@@ -405,8 +452,8 @@ async def update_search_progress(
     matched_delta: int = 0,
     rejected_delta: int = 0,
     source_llm_queued: tuple[str, int] | None = None,
-    source_llm_done: str | None = None,
     force_send: bool = False,
+    **kwargs,
 ):
     if chat_id in PAUSED_USERS:
         return
@@ -418,14 +465,12 @@ async def update_search_progress(
     prog["stage"] = stage
     prog["frame"] = prog.get("frame", 0) + 1
 
-    if source_llm_queued is not None:
-        src_name, llm_cnt = source_llm_queued
+    # Поддержка как нового параметра source_llm_queued, так и старого source_fetched
+    src_info = source_llm_queued or kwargs.get("source_fetched")
+    if src_info is not None:
+        src_name, llm_cnt = src_info
         prog["llm_sources_queued"][src_name] = llm_cnt
-        prog["llm_sources_done"].setdefault(src_name, 0)
         prog["total"] = sum(prog["llm_sources_queued"].values())
-
-    if source_llm_done is not None:
-        prog["llm_sources_done"][source_llm_done] = prog["llm_sources_done"].get(source_llm_done, 0) + 1
 
     if current is not None:
         prog["current"] = current
@@ -444,25 +489,20 @@ async def finish_search_progress(chat_id: int, next_search_ts: float = 0.0):
     if prog:
         prog["active"] = False
         prog["next_search_ts"] = next_search_ts
-        llm_done_dict = dict(prog.get("llm_sources_done", {}))
-        for src in prog.get("llm_sources_queued", {}):
-            llm_done_dict.setdefault(src, 0)
-
-        llm_processed_total = prog.get("current", 0)
         LAST_SCAN_STATS[chat_id] = {
-            "llm_processed": llm_processed_total,
-            "llm_sources_breakdown": llm_done_dict,
+            "llm_processed": prog.get("current", 0),
+            "llm_sources_breakdown": dict(prog.get("llm_sources_queued", {})),
             "matched": prog.get("matched", 0),
             "next_search_ts": next_search_ts,
             "finished_at": time.strftime("%H:%M:%S"),
         }
-    if chat_id in PROGRESS_MESSAGES:
+    if PROGRESS_MESSAGES.get(chat_id):
         await _render_or_send_progress(chat_id, immediate=True)
 
 
 async def refresh_waiting_timer(chat_id: int, next_search_ts: float):
     """Плавно обновляет таймер обратного отсчёта в существующем окне ожидания."""
-    if chat_id in PAUSED_USERS or chat_id not in PROGRESS_MESSAGES:
+    if chat_id in PAUSED_USERS or not PROGRESS_MESSAGES.get(chat_id):
         return
     user_mode = USER_STATE.get(chat_id, {}).get("tab")
     if user_mode in ("settings", "viewed", "favorites", "reading_new"):
@@ -554,7 +594,9 @@ async def send_next_new_vacancy(chat_id: int):
     if chat_id in PAUSED_USERS:
         resume_user_search(chat_id)
 
-    # Очищаем все временные окна (архив, настройки и предыдущие сообщения о завершении поиска)
+    # Сразу блокируем создание фоновых окон прогресса на время показа карточки
+    USER_STATE[chat_id] = {"tab": "reading_new"}
+
     await delete_tracked_message(ARCHIVE_SCREENS, chat_id)
     await delete_tracked_message(SETTINGS_MESSAGES, chat_id)
     await cleanup_status_messages(chat_id)
@@ -588,7 +630,6 @@ async def send_next_new_vacancy(chat_id: int):
         await _render_or_send_progress(chat_id, force_send=True)
         return
 
-    USER_STATE[chat_id] = {"tab": "reading_new"}
     if ACTIVE_REPLY_KB.get(chat_id) != "vacancy_min":
         sent_kb = await bot.send_message(
             chat_id=chat_id,
@@ -770,7 +811,6 @@ async def on_go_to_new_vacancies(callback: types.CallbackQuery, state: FSMContex
             pass
 
     SETTINGS_MESSAGES.pop(chat_id, None)
-    PROGRESS_MESSAGES.pop(chat_id, None)
     await cleanup_status_messages(chat_id)
     await delete_tracked_message(ARCHIVE_SCREENS, chat_id)
     await send_next_new_vacancy(chat_id)
@@ -901,10 +941,10 @@ async def show_archive_tab(chat_id: int, tab: str, index: int = 0, is_edit: bool
     if chat_id in PAUSED_USERS:
         resume_user_search(chat_id)
 
+    USER_STATE[chat_id] = {"tab": tab, "index": index}
     await delete_tracked_message(SETTINGS_MESSAGES, chat_id)
     await cleanup_status_messages(chat_id)
 
-    USER_STATE[chat_id] = {"tab": tab, "index": index}
     user = await asyncio.to_thread(get_user_profile, chat_id)
     min_sal = user.get("min_salary", 0) if user else 0
     vacancies = await asyncio.to_thread(get_vacancies_by_tab, tab, chat_id)
@@ -977,6 +1017,7 @@ def render_settings_screen(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def show_or_update_settings_message(chat_id: int, text: str, kb: InlineKeyboardMarkup):
+    USER_STATE[chat_id] = {"tab": "settings", "index": 0}
     await delete_tracked_message(ARCHIVE_SCREENS, chat_id)
     await cleanup_status_messages(chat_id)
 
@@ -1029,7 +1070,6 @@ async def on_back_to_settings(callback: types.CallbackQuery, state: FSMContext):
     except Exception:
         pass
     await state.clear()
-    USER_STATE[callback.from_user.id] = {"tab": "settings", "index": 0}
     if callback.message:
         SETTINGS_MESSAGES[callback.from_user.id] = callback.message.message_id
     text, kb = await asyncio.to_thread(render_settings_screen, callback.from_user.id)
@@ -1044,7 +1084,6 @@ async def cmd_cancel(message: types.Message, state: FSMContext):
     except Exception:
         pass
     resume_user_search(message.chat.id)
-    USER_STATE[message.chat.id] = {"tab": "settings", "index": 0}
     text, kb = await asyncio.to_thread(render_settings_screen, message.chat.id)
     await show_or_update_settings_message(message.chat.id, "Действие отменено.\n\n" + text, kb)
 
@@ -1057,7 +1096,6 @@ async def open_settings(message: types.Message, state: FSMContext):
         await message.delete()
     except Exception:
         pass
-    USER_STATE[message.chat.id] = {"tab": "settings", "index": 0}
     text, kb = await asyncio.to_thread(render_settings_screen, message.chat.id)
     await show_or_update_settings_message(message.chat.id, text, kb)
 

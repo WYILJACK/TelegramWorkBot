@@ -14,7 +14,6 @@ from bot import (
     dp,
     finish_search_progress,
     init_user_scan_stats,
-    notify_new_vacancy,
     refresh_waiting_timer,
     update_search_progress,
 )
@@ -192,10 +191,7 @@ def try_match_resume(
 
 
 async def collect_user_vacancies(user, repo: VacancyRepository):
-    """
-    Собирает вакансии со всех площадок и передаёт в статистику интерфейса
-    именно количество НОВЫХ вакансий, отправляемых на обработку языковой моделью (LLM).
-    """
+    """Собирает только новые вакансии для глубокой оценки языковой моделью (LLM)."""
     chat_id = user["chat_id"]
     if chat_id in PAUSED_USERS:
         logger.info(f"⏸ Пропускаем сбор для пользователя {chat_id}: ввод настроек.")
@@ -279,7 +275,6 @@ async def collect_user_vacancies(user, repo: VacancyRepository):
 
             new_for_user.append((raw_vac, v, parser))
 
-        # Передаём в UI количество вакансий, которые реально пойдут в LLM
         await update_search_progress(
             chat_id,
             stage=f"{source_name.upper()}: новых для оценки ИИ — {len(new_for_user)} вак.",
@@ -309,7 +304,7 @@ async def evaluate_single_vacancy(
     curr_idx: int = 1,
     total_count: int = 1,
 ):
-    """Оценивает вакансию через LLM и увеличивает счётчик обработанных ИИ вакансий."""
+    """Оценивает вакансию через LLM и обновляет прогресс-бар."""
     chat_id = user["chat_id"]
     if chat_id in PAUSED_USERS:
         return
@@ -362,7 +357,6 @@ async def evaluate_single_vacancy(
             stage=f"Отсеяно по городу ({raw_vac.city})",
             current=curr_idx,
             total=total_count,
-            source_llm_done=v.source.lower(),
             rejected_delta=1,
         )
         return
@@ -399,10 +393,8 @@ async def evaluate_single_vacancy(
             current=curr_idx,
             total=total_count,
             current_title=raw_vac.title,
-            source_llm_done=v.source.lower(),
             matched_delta=1,
         )
-        await notify_new_vacancy(chat_id)
     else:
         await update_search_progress(
             chat_id,
@@ -410,7 +402,6 @@ async def evaluate_single_vacancy(
             current=curr_idx,
             total=total_count,
             current_title=raw_vac.title,
-            source_llm_done=v.source.lower(),
             rejected_delta=1,
         )
 
@@ -460,9 +451,8 @@ async def monitoring_worker():
         next_search_ts = time.time() + sleep_time
         logger.info(f"Цикл завершён за {elapsed:.1f} сек, ожидание {sleep_time:.1f} сек...")
 
-        # Цикл ожидания с живым обновлением таймера обратного отсчёта каждые 5 секунд
         while time.time() < next_search_ts and not WAKEUP_EVENT.is_set():
-            wait_chunk = min(1.0, max(0.1, next_search_ts - time.time()))
+            wait_chunk = min(5.0, max(0.1, next_search_ts - time.time()))
             try:
                 await asyncio.wait_for(WAKEUP_EVENT.wait(), timeout=wait_chunk)
                 logger.info("⚡ Получен сигнал пробуждения (изменение настроек)!")
