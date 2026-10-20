@@ -63,21 +63,13 @@ SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇",
 PAUSED_USERS: set[int] = set()
 WAKEUP_EVENT = asyncio.Event()
 
-# Постоянная нижняя клавиатура (вместо поля ввода текста)
+# Минималистичная нижняя клавиатура (вместо поля ввода текста)
 VACANCY_REPLY_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="➡️ Следующая вакансия")],
         [
             KeyboardButton(text="⭐ Добавить в избранное"),
             KeyboardButton(text="🚀 Отправить отклик"),
-        ],
-        [
-            KeyboardButton(text="📥 Новые"),
-            KeyboardButton(text="👁 Просмотренные"),
-        ],
-        [
-            KeyboardButton(text="⭐ Избранное"),
-            KeyboardButton(text="⚙️ Настройки"),
         ],
     ],
     resize_keyboard=True,
@@ -286,11 +278,11 @@ def init_user_scan_stats(chat_id: int):
         "active": True,
         "frame": 0,
         "stage": "Подключение к hh.ru и farpost.ru...",
-        "llm_sources_queued": {},     # Новых вакансий, переданных в LLM по источникам
-        "llm_sources_done": {},       # Фактически обработано LLM по источникам
+        "llm_sources_queued": {},
+        "llm_sources_done": {},
         "matched": 0,
-        "current": 0,                 # Сколько вакансий уже обработано LLM за цикл
-        "total": 0,                   # Сколько всего новых вакансий в очереди к LLM
+        "current": 0,
+        "total": 0,
         "current_title": "",
         "last_edit": 0.0,
         "next_search_ts": 0.0,
@@ -583,28 +575,29 @@ async def send_next_new_vacancy(chat_id: int):
 
     if not vacancies:
         USER_STATE[chat_id] = {"tab": "waiting_new"}
-        if ACTIVE_REPLY_KB.get(chat_id) != "vacancy":
+        if ACTIVE_REPLY_KB.get(chat_id) != "vacancy_min":
             sent_kb = await bot.send_message(
                 chat_id=chat_id,
-                text="📬 <b>Нижняя панель управления активирована.</b>",
+                text="📬 <b>Нижняя панель управления обновлена.</b>",
                 reply_markup=VACANCY_REPLY_KEYBOARD,
                 parse_mode="HTML",
             )
-            ACTIVE_REPLY_KB[chat_id] = "vacancy"
-            asyncio.create_task(_auto_delete_notice(chat_id, sent_kb.message_id, delay=1.5))
+            ACTIVE_REPLY_KB[chat_id] = "vacancy_min"
+            asyncio.create_task(_auto_delete_notice(chat_id, sent_kb.message_id, delay=1.2))
 
         await _render_or_send_progress(chat_id, force_send=True)
         return
 
     USER_STATE[chat_id] = {"tab": "reading_new"}
-    if ACTIVE_REPLY_KB.get(chat_id) != "vacancy":
-        await bot.send_message(
+    if ACTIVE_REPLY_KB.get(chat_id) != "vacancy_min":
+        sent_kb = await bot.send_message(
             chat_id=chat_id,
-            text="📬 <b>Режим просмотра новых вакансий</b>\n<i>Кнопки управления доступны под каждым сообщением и внизу экрана:</i>",
+            text="📬 <b>Режим просмотра новых вакансий</b>",
             reply_markup=VACANCY_REPLY_KEYBOARD,
             parse_mode="HTML",
         )
-        ACTIVE_REPLY_KB[chat_id] = "vacancy"
+        ACTIVE_REPLY_KB[chat_id] = "vacancy_min"
+        asyncio.create_task(_auto_delete_notice(chat_id, sent_kb.message_id, delay=1.2))
 
     v = vacancies[0]
     vac_id = v["id"]
@@ -653,11 +646,11 @@ async def _enqueue_application(chat_id: int, vac_id: int) -> tuple[bool, str]:
     if "farpost" in source:
         has_sess = bool(await asyncio.to_thread(repo.get_farpost_session, chat_id))
         if not has_sess:
-            return False, "⚠️ Сначала привяжите аккаунт Farpost в меню ⚙️ Настройки!"
+            return False, "⚠️ Сначала привяжите аккаунт Farpost в меню /settings!"
     else:
         has_sess = bool(await asyncio.to_thread(repo.get_hh_session, chat_id))
         if not has_sess:
-            return False, "⚠️ Сначала привяжите аккаунт HeadHunter в меню ⚙️ Настройки!"
+            return False, "⚠️ Сначала привяжите аккаунт HeadHunter в меню /settings!"
 
     await asyncio.to_thread(repo.push_to_apply_queue, chat_id, vac_id)
     return True, f"🚀 Отклик на вакансию «{v.get('title', '')}» поставлен в очередь!"
@@ -712,7 +705,7 @@ async def on_reply_fav_vacancy(message: types.Message):
 
     vac_id = CURRENT_VACANCY_ID.get(chat_id)
     if not vac_id:
-        note = await bot.send_message(chat_id=chat_id, text="⚠️ Сначала откройте вакансию кнопкой «📥 Новые».")
+        note = await bot.send_message(chat_id=chat_id, text="⚠️ Сначала откройте вакансию кнопкой «➡️ Следующая вакансия».")
         asyncio.create_task(_auto_delete_notice(chat_id, note.message_id))
         return
 
@@ -747,7 +740,7 @@ async def on_reply_apply_vacancy(message: types.Message):
 
     vac_id = CURRENT_VACANCY_ID.get(chat_id)
     if not vac_id:
-        note = await bot.send_message(chat_id=chat_id, text="⚠️ Сначала откройте вакансию кнопкой «📥 Новые».")
+        note = await bot.send_message(chat_id=chat_id, text="⚠️ Сначала откройте вакансию кнопкой «➡️ Следующая вакансия».")
         asyncio.create_task(_auto_delete_notice(chat_id, note.message_id))
         return
 
@@ -908,7 +901,6 @@ async def show_archive_tab(chat_id: int, tab: str, index: int = 0, is_edit: bool
     if chat_id in PAUSED_USERS:
         resume_user_search(chat_id)
 
-    # Удаляем окна настроек и завершения поиска при переходе в Архив / Избранное
     await delete_tracked_message(SETTINGS_MESSAGES, chat_id)
     await cleanup_status_messages(chat_id)
 
@@ -985,7 +977,6 @@ def render_settings_screen(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def show_or_update_settings_message(chat_id: int, text: str, kb: InlineKeyboardMarkup):
-    # Удаляем окна архива и статуса поиска при открытии настроек
     await delete_tracked_message(ARCHIVE_SCREENS, chat_id)
     await cleanup_status_messages(chat_id)
 
@@ -1381,12 +1372,12 @@ async def cmd_start(message: types.Message):
         (message.chat.id,),
     )
 
-    ACTIVE_REPLY_KB[message.chat.id] = "vacancy"
+    ACTIVE_REPLY_KB[message.chat.id] = "vacancy_min"
     await bot.send_message(
         chat_id=message.chat.id,
         text=(
             "👋 <b>Добро пожаловать в Smart Job Monitor!</b>\n\n"
-            "Зайдите в <b>⚙️ Настройки</b>, чтобы указать профессию, резюме и привязать HH/Farpost для автооткликов."
+            "Используйте кнопку <b>«Меню»</b> (или команду /settings), чтобы указать профессию, резюме и привязать HH/Farpost для автооткликов."
         ),
         reply_markup=VACANCY_REPLY_KEYBOARD,
         parse_mode="HTML",
@@ -1470,7 +1461,7 @@ async def on_cover_letter(callback: types.CallbackQuery):
     vac_id = int(callback.data.split(":")[1])
     user = await asyncio.to_thread(get_user_profile, callback.from_user.id)
     if not user or not user.get("resume_text"):
-        await callback.message.answer("Сначала загрузите резюме в настройках!")
+        await callback.message.answer("Сначала загрузите резюме в настройках (/settings)!")
         return
 
     v = await asyncio.to_thread(get_single_user_vacancy, callback.from_user.id, vac_id)
