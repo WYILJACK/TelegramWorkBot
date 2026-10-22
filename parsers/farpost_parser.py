@@ -1,25 +1,5 @@
 """
 Парсер вакансий с farpost.ru (раздел "Работа").
-
-Все селекторы ниже подтверждены на реальных сохранённых HTML-страницах
-(страница списка вакансий и страница отдельной вакансии), а не угаданы —
-в отличие от первой версии этого файла, где угаданный `div.bulletinLink`
-не совпал с реальной вёрсткой (там `bulletinLink` — класс ссылки `<a>`,
-а не `<div>`).
-
-Важные находки:
-  - Кодировка сайта — windows-1251, а не UTF-8. Если её не выставить явно,
-    русский текст превратится в кракозябры.
-  - Правильный путь раздела — /rabota/vacansii/, а не /job/vacancy/ (это
-    была ошибка в первой версии).
-  - На странице ОТДЕЛЬНОЙ вакансии farpost сам встраивает структурированные
-    данные schema.org JobPosting (<script type="application/ld+json">) —
-    оттуда чисто достаются title, компания (hiringOrganization.name), город и
-    зарплата (baseSalary). Это НАДЁЖНЕЕ разбора HTML-вёрстки, потому что
-    JSON-LD — стандарт, который сайты стараются не ломать (от него зависит
-    попадание в Google для вакансий). Секции "Работа и обязанности",
-    "Требования", "Образование" и "Опыт" берём из HTML по заголовкам <h3>
-    и атрибутам data-field.
 """
 import html
 import json
@@ -43,16 +23,45 @@ BASE_URL = "https://www.farpost.ru"
 # Контейнер одной карточки в списке вакансий (поддержка табличной и блочной верстки)
 CARD_SELECTOR = "tr.bull-list-item-js, div.bull-item[data-bulletin-id]"
 
+# Известные поля карточки вакансии на Farpost и их человекочитаемые заголовки
+FARPOST_DATA_FIELDS = [
+    ("profession", "Профессия"),
+    ("Sphere", "Сфера деятельности"),
+    ("education", "Образование"),
+    ("experience", "Требуемый опыт"),
+    ("employment", "Занятость"),
+    ("schedule", "График работы"),
+    ("workSchedule", "График работы"),
+    ("driverLicense", "Водительские права"),
+    ("transport", "Наличие транспорта / автомобиля"),
+    ("car", "Наличие автомобиля"),
+    ("auto", "Наличие автомобиля"),
+    ("medicalBook", "Медицинская книжка"),
+    ("jobObligation", "Работа и обязанности"),
+    ("jobRequirements", "Требования"),
+    ("additionalRequirements", "Дополнительные требования"),
+    ("conditions", "Условия работы"),
+    ("jobConditions", "Условия работы"),
+    ("text", "Описание и условия работы"),
+    ("note", "Примечание"),
+]
+
 
 def _clean(text: str) -> str:
-    """На farpost некоторые поля (например, название компании) хранятся в
-    источнике задвоенно HTML-экранированными — из-за этого после обычного
-    parsing иногда остаётся буквальное '&quot;' вместо кавычки. Разэкранируем
-    и убираем лишние пробелы."""
+    """Разэкранирует HTML-сущности и нормализует пробелы."""
     if not text:
         return ""
     cleaned = html.unescape(text)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    return re.sub(r"[ \t\r\f\v]+", " ", cleaned).strip()
+
+
+def _clean_multiline(text: str) -> str:
+    """Разэкранирует HTML и сохраняет переносы строк между пунктами требований."""
+    if not text:
+        return ""
+    cleaned = html.unescape(text)
+    lines = [re.sub(r"\s+", " ", line).strip() for line in cleaned.splitlines()]
+    return "\n".join(line for line in lines if line)
 
 
 class FarpostParser(BaseParser):
@@ -73,7 +82,6 @@ class FarpostParser(BaseParser):
             "Sec-Fetch-Site": "same-origin",
         })
 
-        # Универсальная подстановка кук (словарь, список словарей или строка)
         if cookies:
             if isinstance(cookies, dict):
                 self.session.cookies.update({str(k): str(v) for k, v in cookies.items()})
@@ -104,10 +112,6 @@ class FarpostParser(BaseParser):
         return all_vacancies
 
     def _fetch_for_keyword(self, keyword: str) -> List[Vacancy]:
-        # Подтверждено на реальной сохранённой странице: farpost фильтрует
-        # НЕ через ?query=, а через "красивый" путь /rabota/vacansii/+/<Профессия>/,
-        # где <Профессия> — точное название из собственного справочника
-        # профессий farpost (пробелы кодируются как "+", UTF-8).
         encoded_term = quote_plus(keyword)
         url = f"{self._base_section_url()}+/{encoded_term}/"
 
@@ -121,10 +125,6 @@ class FarpostParser(BaseParser):
 
         soup = BeautifulSoup(resp.text, "lxml")
 
-        # Диагностика: если farpost не распознал keyword как известную ему
-        # профессию, он тихо отдаёт страницу без фильтрации (200 OK, не 404) —
-        # отличить это можно по полю поиска: сайт обычно подставляет туда
-        # распознанную профессию.
         search_input = soup.find("input", {"name": "query"})
         echoed_value = search_input.get("value", "") if search_input else None
 
@@ -139,8 +139,7 @@ class FarpostParser(BaseParser):
                 )
             else:
                 logger.warning(
-                    "farpost: по селектору CARD_SELECTOR=%r ничего не найдено — "
-                    "вероятно, вакансий нет или разметка изменилась (%s)",
+                    "farpost: по селектору CARD_SELECTOR=%r ничего не найдено (%s)",
                     CARD_SELECTOR, url,
                 )
             return []
@@ -148,8 +147,7 @@ class FarpostParser(BaseParser):
         if echoed_value is not None and echoed_value.lower() != keyword.lower():
             logger.warning(
                 "farpost: похоже, %r не распознан как профессия из справочника "
-                "farpost (поле поиска вернуло %r) — результаты ниже могут "
-                "быть нерелевантны. Проверь вручную в браузере: %s",
+                "farpost (поле поиска вернуло %r): %s",
                 keyword, echoed_value, url,
             )
 
@@ -161,7 +159,6 @@ class FarpostParser(BaseParser):
         return vacancies
 
     def _parse_row(self, row) -> Optional[Vacancy]:
-        # data-bulletin-id на div.bull-item — надёжный числовой id вакансии
         vacancy_id = row.get("data-bulletin-id")
         if not vacancy_id:
             bull_item = row.select_one("div.bull-item[data-bulletin-id], [data-bulletin-id]")
@@ -179,12 +176,12 @@ class FarpostParser(BaseParser):
         if not vacancy_id:
             return None
 
-        title = _clean(link_tag.get_text(strip=True))
+        title = _clean(link_tag.get_text(" ", strip=True))
         if not title:
             return None
 
         company_tag = row.select_one("div.bull-item__annotation-row, .ellipsis-text__left-side")
-        company = _clean(company_tag.get_text(strip=True)) if company_tag else ""
+        company = _clean(company_tag.get_text(" ", strip=True)) if company_tag else ""
 
         price_tag = row.select_one("div.price-block__final-price, .finalPrice, [data-role='price']")
         salary = _clean(price_tag.get_text(" ", strip=True)) if price_tag else ""
@@ -195,7 +192,7 @@ class FarpostParser(BaseParser):
             title=title,
             company=company,
             salary=salary,
-            requirements="",  # подробности — только на странице вакансии, см. fetch_full_details
+            requirements="",
             url=url,
             published_at=None,
         )
@@ -203,7 +200,8 @@ class FarpostParser(BaseParser):
     def fetch_full_details(self, url: str) -> dict:
         """
         Дозапрос полных данных со страницы вакансии.
-        Возвращает {"description", "company", "salary", "city"}.
+        Собирает все поля анкеты (включая транспорт, права, условия, обязанности и требования),
+        секции <h3> и JSON-LD без потери блоков.
         """
         empty = {"description": "", "company": "", "salary": "", "city": ""}
         if not url:
@@ -225,59 +223,75 @@ class FarpostParser(BaseParser):
         if not company:
             comp_el = soup.select_one('[data-field="firmTitle"], .seller-summary-user, .userNick a')
             if comp_el:
-                company = _clean(comp_el.get_text(strip=True))
+                company = _clean(comp_el.get_text(" ", strip=True))
 
         if not salary:
-            sal_el = soup.select_one('[data-field*="salaryMin"], .viewbull-summary-price__value')
+            sal_el = soup.select_one('[data-field*="salary"], .viewbull-summary-price__value')
             if sal_el:
                 salary = _clean(sal_el.get_text(" ", strip=True))
 
         if not city:
             place_el = soup.select_one('[data-field="district~jobPlacement"], [data-field="city"]')
             if place_el:
-                city = _clean(place_el.get_text(strip=True))
+                city = _clean(place_el.get_text(" ", strip=True))
 
-        # 2. Сбор всех текстовых блоков со страницы
-        sections = []
+        sections: list[str] = []
+        seen_texts: set[str] = set()
 
-        edu_el = soup.select_one('[data-field="education"]')
-        if edu_el:
-            sections.append(f"Образование: {_clean(edu_el.get_text(strip=True))}")
+        def _add_section(label: str, val: str):
+            val_cleaned = _clean_multiline(val)
+            if not val_cleaned:
+                return
+            norm = re.sub(r"\W+", "", val_cleaned.lower())
+            if not norm or norm in seen_texts:
+                return
+            seen_texts.add(norm)
+            if label:
+                sections.append(f"{label}:\n{val_cleaned}" if "\n" in val_cleaned or len(val_cleaned) > 70 else f"{label}: {val_cleaned}")
+            else:
+                sections.append(val_cleaned)
 
-        exp_el = soup.select_one('[data-field="experience"]')
-        if exp_el:
-            sections.append(f"Требуемый опыт: {_clean(exp_el.get_text(strip=True))}")
+        # 2. Извлекаем известные атрибуты data-field
+        for field_key, label in FARPOST_DATA_FIELDS:
+            el = soup.select_one(f'[data-field="{field_key}"]')
+            if el:
+                _add_section(label, el.get_text(separator="\n", strip=True))
 
-        oblig_el = soup.select_one('[data-field="jobObligation"]')
-        if oblig_el:
-            sections.append(f"Работа и обязанности:\n{_clean(oblig_el.get_text(separator=' ', strip=True))}")
-
-        req_el = soup.select_one('[data-field="jobRequirements"]')
-        if req_el:
-            sections.append(f"Требования:\n{_clean(req_el.get_text(separator=' ', strip=True))}")
-
-        text_el = soup.select_one('[data-field="text"]')
-        if text_el:
-            sections.append(f"Условия работы:\n{_clean(text_el.get_text(separator=' ', strip=True))}")
-
-        # Если по data-field ничего не нашлось, собираем по заголовкам <h3> или берем из JSON-LD
-        if not sections:
-            for h3 in soup.find_all("h3"):
-                heading = h3.get_text(strip=True)
-                if heading not in ("Работа и обязанности", "Требования"):
+        # 3. Дополнительно обходим ВСЕ поля внутри блока описания (#fieldsetView / .field),
+        # чтобы не пропустить нестандартные поля («Наличие транспорта», «Водительские права», «Особые условия» и т.д.)
+        for field_row in soup.select("#fieldsetView .field, .viewbull-field__container, div.field"):
+            label_el = field_row.select_one(".label, .fieldLabel, .viewbull-field__label, dt, h3")
+            value_el = field_row.select_one(".value, .fieldValue, .viewbull-field__value, dd, [data-field]")
+            if value_el:
+                lbl = _clean(label_el.get_text(" ", strip=True)).rstrip(":") if label_el else ""
+                if lbl.lower() in ("компания", "организация", "зарплата", "оплата", "адрес", "район"):
                     continue
-                parts = []
-                for sib in h3.find_next_siblings():
-                    if sib.name == "h3":
-                        break
-                    text = sib.get_text(" ", strip=True)
-                    if text:
-                        parts.append(text)
-                if parts:
-                    sections.append(f"{heading}:\n" + "\n".join(parts))
+                _add_section(lbl or "Параметр вакансии", value_el.get_text(separator="\n", strip=True))
 
-        if not sections and jsonld_desc:
-            sections.append(f"Описание вакансии:\n{jsonld_desc}")
+        # 4. Проверяем все секции с заголовками <h3> (Работа и обязанности, Требования, Условия и др.)
+        for h3 in soup.find_all(["h3", "h2"]):
+            heading = _clean(h3.get_text(" ", strip=True)).rstrip(":")
+            if not heading or not any(
+                kw in heading.lower()
+                for kw in ("обязан", "требован", "услов", "описан", "работа", "навык", "транспорт", "авто", "дополнит")
+            ):
+                continue
+            parts = []
+            for sib in h3.find_next_siblings():
+                if sib.name in ("h3", "h2"):
+                    break
+                text = sib.get_text("\n", strip=True)
+                if text:
+                    parts.append(text)
+            if parts:
+                _add_section(heading, "\n".join(parts))
+
+        # 5. Если в JSON-LD есть описание (или дополнительные абзацы, не попавшие в HTML-поля), добавляем его
+        if jsonld_desc:
+            combined_so_far = " ".join(sections).lower()
+            # Проверяем, не упущен ли текст из JSON-LD (например, если в HTML спарсились только Образование и Опыт)
+            if len(combined_so_far) < len(jsonld_desc) * 0.75:
+                _add_section("Полное описание вакансии", jsonld_desc)
 
         description = "\n\n".join(sections).strip()
 
@@ -313,16 +327,17 @@ class FarpostParser(BaseParser):
 
             salary = ""
             base_salary = data.get("baseSalary") or {}
-            value = base_salary.get("value") or {}
-            currency = base_salary.get("currency", "")
-            min_v = value.get("minValue")
-            max_v = value.get("maxValue")
-            if min_v and max_v:
-                salary = f"{min_v} - {max_v} {currency}".replace(".00", "")
-            elif min_v:
-                salary = f"от {min_v} {currency}".replace(".00", "")
-            elif max_v:
-                salary = f"до {max_v} {currency}".replace(".00", "")
+            value = base_salary.get("value") if isinstance(base_salary, dict) else {}
+            if isinstance(value, dict):
+                currency = base_salary.get("currency", "")
+                min_v = value.get("minValue")
+                max_v = value.get("maxValue")
+                if min_v and max_v:
+                    salary = f"{min_v} - {max_v} {currency}".replace(".00", "")
+                elif min_v:
+                    salary = f"от {min_v} {currency}".replace(".00", "")
+                elif max_v:
+                    salary = f"до {max_v} {currency}".replace(".00", "")
 
             city = ""
             job_loc = data.get("jobLocation") or {}
@@ -332,7 +347,12 @@ class FarpostParser(BaseParser):
                     city = addr.get("addressLocality") or addr.get("streetAddress", "")
             city = _clean(city)
 
-            jsonld_desc = _clean(data.get("description", ""))
+            raw_desc = data.get("description", "") or ""
+            if "<" in raw_desc and ">" in raw_desc:
+                desc_soup = BeautifulSoup(raw_desc, "lxml")
+                jsonld_desc = _clean_multiline(desc_soup.get_text(separator="\n", strip=True))
+            else:
+                jsonld_desc = _clean_multiline(raw_desc)
 
             return company, salary, city, jsonld_desc
 
@@ -340,7 +360,6 @@ class FarpostParser(BaseParser):
 
 
 if __name__ == "__main__":
-    # Быстрый ручной тест: python parsers/farpost_parser.py
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     parser = FarpostParser()
     found = parser.fetch_vacancies()
