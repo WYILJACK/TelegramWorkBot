@@ -96,17 +96,6 @@ async def ensure_reply_keyboard_visible(chat_id: int, force_refresh: bool = Fals
         return
 
     old_anchor_id = REPLY_KB_ANCHOR_MSG.pop(chat_id, None)
-    try:
-        sent_kb = await bot.send_message(
-            chat_id=chat_id,
-            text="🎛 <i>Панель управления вакансиями активна</i>",
-            reply_markup=VACANCY_REPLY_KEYBOARD,
-            parse_mode="HTML",
-        )
-        REPLY_KB_ANCHOR_MSG[chat_id] = sent_kb.message_id
-        ACTIVE_REPLY_KB[chat_id] = "vacancy_min"
-    except Exception:
-        pass
 
     if old_anchor_id:
         try:
