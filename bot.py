@@ -55,6 +55,8 @@ PROGRESS_LOCKS: dict[int, asyncio.Lock] = {}
 VACANCY_CHAT_MESSAGES: dict[tuple[int, int], int] = {}
 CURRENT_VACANCY_ID: dict[int, int] = {}
 ACTIVE_REPLY_KB: dict[int, str] = {}
+# Храним ID сообщения-держателя нижней клавиатуры (его нельзя автоудалять, иначе пропадает меню)
+REPLY_KB_ANCHOR_MSG: dict[int, int] = {}
 
 USER_STATE: dict[int, dict] = {}
 SEARCH_PROGRESS: dict[int, dict] = {}
@@ -75,6 +77,7 @@ VACANCY_REPLY_KEYBOARD = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
     is_persistent=True,
+    one_time_keyboard=False,
 )
 
 
@@ -82,6 +85,34 @@ def _get_progress_lock(chat_id: int) -> asyncio.Lock:
     if chat_id not in PROGRESS_LOCKS:
         PROGRESS_LOCKS[chat_id] = asyncio.Lock()
     return PROGRESS_LOCKS[chat_id]
+
+
+async def ensure_reply_keyboard_visible(chat_id: int, force_refresh: bool = False):
+    """
+    Гарантирует, что нижняя клавиатура (VACANCY_REPLY_KEYBOARD) закреплена в чате.
+    Сообщение-носитель НЕ удаляется таймером, чтобы клиент Telegram не скрывал меню.
+    """
+    if ACTIVE_REPLY_KB.get(chat_id) == "vacancy_min" and chat_id in REPLY_KB_ANCHOR_MSG and not force_refresh:
+        return
+
+    old_anchor_id = REPLY_KB_ANCHOR_MSG.pop(chat_id, None)
+    try:
+        sent_kb = await bot.send_message(
+            chat_id=chat_id,
+            text="🎛 <i>Панель управления вакансиями активна</i>",
+            reply_markup=VACANCY_REPLY_KEYBOARD,
+            parse_mode="HTML",
+        )
+        REPLY_KB_ANCHOR_MSG[chat_id] = sent_kb.message_id
+        ACTIVE_REPLY_KB[chat_id] = "vacancy_min"
+    except Exception:
+        pass
+
+    if old_anchor_id:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=old_anchor_id)
+        except Exception:
+            pass
 
 
 class ChangeCityFSM(StatesGroup):
@@ -526,6 +557,72 @@ async def auto_update_current_screen(chat_id: int, force_if_empty: bool = False)
     return
 
 
+# ==================== Форматирование анализа навыков в 2 графы ====================
+def format_skills_analysis(raw_skills: str, score: int = 0) -> str:
+    """
+    Форматирует раздел «Анализ навыков» в 2 отдельные читаемые графы:
+    1) Недостающие навыки
+    2) Учтённые навыки
+    Поддерживает как новые записи, так и старые записи из кэша БД.
+    """
+    cleaned = (raw_skills or "").strip()
+    if not cleaned or cleaned.lower() in ("полное соответствие стека", "нет", "none", "полное соответствие требованиям и компетенциям"):
+        missing_val = "критических пробелов не выявлено" if score >= 80 else "разница в требуемом опыте/грейде"
+        matched_val = "полное соответствие профилю и ключевым требованиям"
+        return (
+            f"\n   1) <b>Недостающие навыки:</b> {missing_val}"
+            f"\n   2) <b>Учтённые навыки:</b> {matched_val}"
+        )
+
+    # Если строка уже содержит нумерацию 1) и 2)
+    if "1)" in cleaned and "2)" in cleaned:
+        lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+        out = []
+        for line in lines:
+            safe = html.escape(line)
+            safe = re.sub(
+                r"^1\)\s*(?:Недостающие навыки|Не хватает)\s*:\s*",
+                "   1) <b>Недостающие навыки:</b> ",
+                safe,
+                flags=re.IGNORECASE,
+            )
+            safe = re.sub(
+                r"^2\)\s*(?:Учтённые навыки|Учтенные навыки|Учтено)\s*:\s*",
+                "   2) <b>Учтённые навыки:</b> ",
+                safe,
+                flags=re.IGNORECASE,
+            )
+            out.append(safe)
+        return "\n" + "\n".join(out)
+
+    missing_val = "не выявлено"
+    matched_val = "базовое соответствие профилю"
+
+    if "|" in cleaned:
+        parts = [p.strip() for p in cleaned.split("|", 1)]
+        for p in parts:
+            p_low = p.lower()
+            if p_low.startswith("не хватает:"):
+                missing_val = p[len("не хватает:"):].strip() or "не выявлено"
+            elif p_low.startswith("недостающие навыки:"):
+                missing_val = p[len("недостающие навыки:"):].strip() or "не выявлено"
+            elif p_low.startswith("учтено:"):
+                matched_val = p[len("учтено:"):].strip() or "не указаны"
+            elif p_low.startswith("учтённые навыки:") or p_low.startswith("учтенные навыки:"):
+                matched_val = p.split(":", 1)[1].strip() or "не указаны"
+    elif cleaned.lower().startswith("не хватает:"):
+        missing_val = cleaned[len("не хватает:"):].strip() or "не выявлено"
+    elif cleaned.lower().startswith("учтено:"):
+        matched_val = cleaned[len("учтено:"):].strip() or "не указаны"
+    else:
+        missing_val = cleaned
+
+    return (
+        f"\n   1) <b>Недостающие навыки:</b> {html.escape(missing_val)}"
+        f"\n   2) <b>Учтённые навыки:</b> {html.escape(matched_val)}"
+    )
+
+
 # ==================== Карточки новых вакансий и единые обработчики кнопок ====================
 def build_new_vacancy_message(v: dict, chat_id: int, show_next_button: bool = True) -> tuple[str, InlineKeyboardMarkup]:
     title = html.escape(v.get("title") or "Без названия")
@@ -541,10 +638,7 @@ def build_new_vacancy_message(v: dict, chat_id: int, show_next_button: bool = Tr
     in_queue, q_status = repo.is_in_queue_or_applied(chat_id, vac_id)
 
     raw_skills = (v.get("missing_skills") or "").strip()
-    if not raw_skills or raw_skills.lower() in ["полное соответствие стека", "нет", "none"]:
-        skills = "Полное соответствие стека" if score >= 80 else "Стек совпадает (разница в требуемом опыте/грейде)"
-    else:
-        skills = html.escape(raw_skills)
+    skills_block = format_skills_analysis(raw_skills, score)
 
     source_raw = (v.get("source") or "").lower()
     source_title = "HeadHunter (hh.ru)" if "hh" in source_raw else ("Farpost (farpost.ru)" if "farpost" in source_raw else v.get("source", ""))
@@ -557,7 +651,7 @@ def build_new_vacancy_message(v: dict, chat_id: int, show_next_button: bool = Tr
         f"🌐 <b>Источник:</b> {source_title}\n"
         f"💰 <b>Зарплата:</b> {salary}\n"
         f"📊 <b>Соответствие резюме:</b> {score}%\n"
-        f"⚠️ <b>Анализ навыков:</b> {skills}"
+        f"⚠️ <b>Анализ навыков:</b>{skills_block}"
     )
     if url:
         text += f"\n🔗 <a href='{html.escape(url)}'>Открыть вакансию на сайте</a>"
@@ -590,7 +684,7 @@ def _message_has_next_button(message: types.Message) -> bool:
     )
 
 
-async def send_next_new_vacancy(chat_id: int):
+async def send_next_new_vacancy(chat_id: int, force_kb_refresh: bool = False):
     if chat_id in PAUSED_USERS:
         resume_user_search(chat_id)
 
@@ -600,6 +694,9 @@ async def send_next_new_vacancy(chat_id: int):
     await delete_tracked_message(ARCHIVE_SCREENS, chat_id)
     await delete_tracked_message(SETTINGS_MESSAGES, chat_id)
     await cleanup_status_messages(chat_id)
+
+    # Гарантируем, что нижняя клавиатура видна и не удаляется таймером
+    await ensure_reply_keyboard_visible(chat_id, force_refresh=force_kb_refresh)
 
     prev_vac_id = CURRENT_VACANCY_ID.get(chat_id)
     if prev_vac_id:
@@ -617,28 +714,8 @@ async def send_next_new_vacancy(chat_id: int):
 
     if not vacancies:
         USER_STATE[chat_id] = {"tab": "waiting_new"}
-        if ACTIVE_REPLY_KB.get(chat_id) != "vacancy_min":
-            sent_kb = await bot.send_message(
-                chat_id=chat_id,
-                text="📬 <b>Нижняя панель управления обновлена.</b>",
-                reply_markup=VACANCY_REPLY_KEYBOARD,
-                parse_mode="HTML",
-            )
-            ACTIVE_REPLY_KB[chat_id] = "vacancy_min"
-            asyncio.create_task(_auto_delete_notice(chat_id, sent_kb.message_id, delay=1.2))
-
         await _render_or_send_progress(chat_id, force_send=True)
         return
-
-    if ACTIVE_REPLY_KB.get(chat_id) != "vacancy_min":
-        sent_kb = await bot.send_message(
-            chat_id=chat_id,
-            text="📬 <b>Режим просмотра новых вакансий</b>",
-            reply_markup=VACANCY_REPLY_KEYBOARD,
-            parse_mode="HTML",
-        )
-        ACTIVE_REPLY_KB[chat_id] = "vacancy_min"
-        asyncio.create_task(_auto_delete_notice(chat_id, sent_kb.message_id, delay=1.2))
 
     v = vacancies[0]
     vac_id = v["id"]
@@ -813,7 +890,7 @@ async def on_go_to_new_vacancies(callback: types.CallbackQuery, state: FSMContex
     SETTINGS_MESSAGES.pop(chat_id, None)
     await cleanup_status_messages(chat_id)
     await delete_tracked_message(ARCHIVE_SCREENS, chat_id)
-    await send_next_new_vacancy(chat_id)
+    await send_next_new_vacancy(chat_id, force_kb_refresh=True)
 
 
 # ==================== Воркер очереди (стека) откликов ====================
@@ -889,7 +966,7 @@ def render_archive_card(vacancies: list, index: int, tab: str, min_sal: int = 0,
 
     in_queue, q_status = repo.is_in_queue_or_applied(chat_id, vac_id)
     raw_skills = (v.get("missing_skills") or "").strip()
-    skills = html.escape(raw_skills) if raw_skills else "Полное соответствие стека"
+    skills_block = format_skills_analysis(raw_skills, score)
 
     source_raw = (v.get("source") or "").lower()
     source_title = "HeadHunter (hh.ru)" if "hh" in source_raw else ("Farpost (farpost.ru)" if "farpost" in source_raw else v.get("source", ""))
@@ -903,7 +980,7 @@ def render_archive_card(vacancies: list, index: int, tab: str, min_sal: int = 0,
         f"🌐 <b>Источник:</b> {source_title}\n"
         f"💰 <b>Зарплата:</b> {salary}\n"
         f"📊 <b>Соответствие резюме:</b> {score}%\n"
-        f"⚠️ <b>Анализ навыков:</b> {skills}\n"
+        f"⚠️ <b>Анализ навыков:</b>{skills_block}\n"
     )
 
     nav_row = []
@@ -1410,8 +1487,8 @@ async def cmd_start(message: types.Message):
         (message.chat.id,),
     )
 
-    ACTIVE_REPLY_KB[message.chat.id] = "vacancy_min"
-    await bot.send_message(
+    old_anchor = REPLY_KB_ANCHOR_MSG.pop(message.chat.id, None)
+    sent = await bot.send_message(
         chat_id=message.chat.id,
         text=(
             "👋 <b>Добро пожаловать в Smart Job Monitor!</b>\n\n"
@@ -1420,6 +1497,14 @@ async def cmd_start(message: types.Message):
         reply_markup=VACANCY_REPLY_KEYBOARD,
         parse_mode="HTML",
     )
+    REPLY_KB_ANCHOR_MSG[message.chat.id] = sent.message_id
+    ACTIVE_REPLY_KB[message.chat.id] = "vacancy_min"
+
+    if old_anchor:
+        try:
+            await bot.delete_message(chat_id=message.chat.id, message_id=old_anchor)
+        except Exception:
+            pass
 
 
 @dp.message(F.text == "📥 Новые")
@@ -1430,7 +1515,7 @@ async def menu_new(message: types.Message, state: FSMContext):
         await message.delete()
     except Exception:
         pass
-    await send_next_new_vacancy(message.chat.id)
+    await send_next_new_vacancy(message.chat.id, force_kb_refresh=True)
 
 
 @dp.message(F.text == "👁 Просмотренные")
