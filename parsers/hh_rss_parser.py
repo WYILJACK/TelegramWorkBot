@@ -1,38 +1,14 @@
 """
-Парсер вакансий hh.ru через RSS-фид поискового запроса.
-
-⚠️ ВАЖНО — прочитай перед использованием:
-Статус классического RSS-экспорта поиска на hh.ru в 2026 году не подтверждён
-на 100%: это старая фича сайта, и её судьба неочевидна на фоне того, что
-текущий раздел "автопоиск" в личном кабинете описан именно как подписка с
-push/email/SMS-уведомлениями, а не как публичный RSS-URL.
-
-Поэтому парсер:
-  1. Пробует по очереди несколько URL-шаблонов из config.HH_RSS_URL_TEMPLATES.
-  2. Строго проверяет, что ответ действительно похож на RSS/XML, а не на
-     HTML-страницу (редирект на форму логина, капчу и т.п.) — иначе не
-     пытается "притянуть" мусорные данные, а явно логирует ошибку.
-  3. Запоминает первый сработавший шаблон и дальше использует только его —
-     чтобы не дёргать по несколько URL на каждой итерации.
-
-Если после первого запуска в логе видишь "не удалось получить рабочий RSS" —
-считай RSS нерабочим для твоего аккаунта/региона и полагайся на email-резерв
-(hh_email_parser.py), которая построена на официально задокументированной
-фиче hh.ru.
-
-Как проверить вручную (быстрее, чем гадать по логам):
-  1. Возьми любой URL из HH_RSS_URL_TEMPLATES, подставь текст поиска и area.
-  2. Открой в браузере. Если браузер показывает XML/RSS-ленту (или браузер
-     предлагает открыть в приложении-читалке RSS) — работает, можно
-     использовать. Если открывается обычная HTML-страница поиска или форма
-     входа — не работает.
+Парсер вакансий hh.ru через RSS-фид поискового запроса с полным обогащением данных.
 """
+import html
 import logging
 import re
 from datetime import datetime
 from typing import List, Optional
 from urllib.parse import quote
 
+from bs4 import BeautifulSoup
 import feedparser
 import requests
 
@@ -58,8 +34,12 @@ class HHRssParser(BaseParser):
 
     def fetch_vacancies(self) -> List[Vacancy]:
         all_vacancies: List[Vacancy] = []
+        seen_ids = set()
         for keyword in self.keywords:
-            all_vacancies.extend(self._fetch_for_keyword(keyword))
+            for v in self._fetch_for_keyword(keyword):
+                if v.external_id not in seen_ids:
+                    seen_ids.add(v.external_id)
+                    all_vacancies.append(v)
         return all_vacancies
 
     def _fetch_for_keyword(self, keyword: str) -> List[Vacancy]:
@@ -76,7 +56,7 @@ class HHRssParser(BaseParser):
                 continue
 
             if not self._looks_like_rss(resp.text):
-                logger.warning("hh RSS: ответ %s не похож на RSS-ленту (см. docstring файла)", url)
+                logger.warning("hh RSS: ответ %s не похож на RSS-ленту", url)
                 continue
 
             feed = feedparser.parse(resp.text)
@@ -91,8 +71,7 @@ class HHRssParser(BaseParser):
             return [self._entry_to_vacancy(e) for e in feed.entries]
 
         logger.error(
-            "hh RSS: не удалось получить рабочий RSS ни по одному из шаблонов. "
-            "Скорее всего, эта фича недоступна — переключайся на email-резерв."
+            "hh RSS: не удалось получить рабочий RSS ни по одному из шаблонов."
         )
         return []
 
@@ -109,11 +88,6 @@ class HHRssParser(BaseParser):
         title = entry.get("title", "")
         summary = entry.get("summary", "") or ""
 
-        # RSS не отдаёт компанию отдельным полем и не даёт надёжного способа
-        # вытащить её из текста — оставляем пустой (модель Vacancy сама
-        # подставит заглушку "Компания не указана"), а настоящую компанию
-        # дозапрашиваем со страницы вакансии для новых вакансий, см. main.py
-        # и fetch_full_details().
         salary = self._guess_salary(summary) or self._guess_salary(title)
 
         published = None
@@ -133,7 +107,7 @@ class HHRssParser(BaseParser):
 
     @staticmethod
     def _extract_id(url: str) -> Optional[str]:
-        match = re.search(r"/vacancy/(\d+)", url)
+        match = re.search(r"/vacancy/(\d+)", url or "")
         return match.group(1) if match else None
 
     @staticmethod
@@ -147,24 +121,91 @@ class HHRssParser(BaseParser):
 
     @staticmethod
     def _strip_html(text: str) -> str:
-        no_tags = re.sub(r"<[^>]+>", " ", text or "")
-        return re.sub(r"\s+", " ", no_tags).strip()
+        if not text:
+            return ""
+        soup = BeautifulSoup(text, "lxml")
+        cleaned = soup.get_text(separator="\n", strip=True)
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in html.unescape(cleaned).splitlines()]
+        return "\n".join(line for line in lines if line)
+
+    def _fetch_details_via_api(self, vacancy_id: str) -> Optional[dict]:
+        """Получает полные структурированные данные вакансии через публичный API hh.ru."""
+        api_base = getattr(config, "HH_API_URL", "https://api.hh.ru/vacancies").rstrip("/")
+        api_url = f"{api_base}/{vacancy_id}"
+        try:
+            resp = self.session.get(
+                api_url,
+                headers={"User-Agent": getattr(config, "HH_USER_AGENT", "JobMonitorBot/1.0")},
+                timeout=config.REQUEST_TIMEOUT,
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+        except Exception:
+            return None
+
+        employer = (data.get("employer") or {}).get("name", "")
+        company = re.sub(r"\s+", " ", employer).strip()
+
+        header_lines = []
+        exp_name = (data.get("experience") or {}).get("name")
+        if exp_name:
+            header_lines.append(f"Требуемый опыт работы: {exp_name}")
+
+        emp_name = (data.get("employment") or {}).get("name")
+        sched_name = (data.get("schedule") or {}).get("name")
+        if emp_name or sched_name:
+            modes = ", ".join(filter(None, [emp_name, sched_name]))
+            header_lines.append(f"Занятость и график: {modes}")
+
+        licenses = [
+            lic.get("id") for lic in (data.get("driver_license_types") or []) if isinstance(lic, dict) and lic.get("id")
+        ]
+        if licenses:
+            header_lines.append(f"Требуются водительские права категории: {', '.join(licenses)}")
+
+        raw_desc = data.get("description") or ""
+        body_text = self._strip_html(raw_desc)
+
+        key_skills = ", ".join(
+            s.get("name", "").strip()
+            for s in (data.get("key_skills") or [])
+            if isinstance(s, dict) and s.get("name")
+        )
+
+        parts = []
+        if header_lines:
+            parts.append("\n".join(header_lines))
+        if body_text:
+            parts.append(body_text)
+        if key_skills:
+            parts.append(f"Ключевые навыки: {key_skills}")
+
+        full_description = "\n\n".join(parts).strip()
+        if not full_description:
+            return None
+
+        return {
+            "description": full_description,
+            "company": company,
+            "key_skills": key_skills,
+        }
 
     def fetch_full_details(self, url: str) -> dict:
-        """Дозапрос полных данных со страницы вакансии — вызывать только для
-        новых вакансий (см. main.py). Возвращает {"description", "company",
-        "key_skills"}, любое поле может быть пустым, если не нашлось /
-        страница защищена капчей.
-
-        Раньше здесь была попытка угадать компанию из заголовка RSS
-        (формат "Вакансия (Компания)") — она оказалась неверной: в реальных
-        заголовках hh.ru в скобках чаще уточнение специализации, а не
-        компания (пример: "Fullstack-разработчик (JavaScript / TypeScript,
-        PHP)"). Поэтому компанию теперь берём только со страницы вакансии.
+        """
+        Дозапрос полных данных со страницы вакансии (API hh.ru + HTML-фоллбэк).
+        Возвращает {"description", "company", "key_skills"}.
         """
         empty = {"description": "", "company": "", "key_skills": ""}
         if not url:
             return empty
+
+        vacancy_id = self._extract_id(url)
+        if vacancy_id:
+            api_details = self._fetch_details_via_api(vacancy_id)
+            if api_details and api_details.get("description"):
+                return api_details
+
         try:
             resp = self.session.get(url, timeout=config.REQUEST_TIMEOUT)
             resp.raise_for_status()
@@ -173,41 +214,47 @@ class HHRssParser(BaseParser):
             return empty
 
         if any(marker.lower() in resp.text.lower() for marker in CAPTCHA_MARKERS):
-            logger.warning(
-                "hh RSS: страница %s отдала капчу/защиту от бота — полные данные пропущены. "
-                "Если это происходит часто, выключи HH_RSS_FETCH_FULL_TEXT в config.py.",
-                url,
-            )
+            logger.warning("hh RSS: страница %s отдала капчу — полные данные пропущены.", url)
             return empty
 
         try:
-            from bs4 import BeautifulSoup
             soup = BeautifulSoup(resp.text, "lxml")
 
-            # data-qa="vacancy-description" — блок с описанием вакансии.
+            header_lines = []
+            exp_tag = soup.select_one('[data-qa="vacancy-experience"], [data-qa="work-experience-text"]')
+            if exp_tag:
+                header_lines.append(f"Требуемый опыт работы: {exp_tag.get_text(' ', strip=True)}")
+
+            emp_tags = soup.select(
+                '[data-qa="vacancy-view-employment-mode"], '
+                '[data-qa="common-employment-text"], '
+                '[data-qa="work-formats-text"], '
+                '[data-qa="work-schedule-by-days-text"]'
+            )
+            if emp_tags:
+                emp_str = "; ".join(dict.fromkeys(t.get_text(" ", strip=True) for t in emp_tags if t.get_text(strip=True)))
+                if emp_str:
+                    header_lines.append(f"Условия занятости: {emp_str}")
+
             desc_tag = soup.select_one('[data-qa="vacancy-description"]')
-            description = desc_tag.get_text(separator="\n", strip=True) if desc_tag else ""
+            body_text = desc_tag.get_text(separator="\n", strip=True) if desc_tag else ""
 
-            # data-qa="vacancy-company-name" — распространённый атрибут для
-            # названия компании на странице вакансии hh.ru. Не проверено
-            # мной вживую на всех типах страниц — если после запуска в
-            # requirements/company будет пусто, пришли мне сохранённый HTML
-            # такой страницы, поправлю селектор точно.
+            # Используем separator=" " чтобы соседние <span>ИП</span><span>Жуков</span> не склеивались в "ИПЖуков"
             company_tag = soup.select_one('[data-qa="vacancy-company-name"]')
-            company = company_tag.get_text(strip=True) if company_tag else ""
-            if not company:
-                logger.warning(
-                    "hh RSS: не удалось найти компанию на %s по селектору "
-                    "vacancy-company-name — возможно, вёрстка отличается",
-                    url,
-                )
+            company = re.sub(r"\s+", " ", company_tag.get_text(" ", strip=True)).strip() if company_tag else ""
 
-            # data-qa="skills-element" — отдельные теги "ключевых навыков",
-            # которые сам hh.ru показывает под описанием. Более чистый
-            # сигнал для сравнения с резюме на этапе 2, чем весь текст целиком.
-            skill_tags = soup.select('[data-qa="skills-element"]')
-            key_skills = ", ".join(t.get_text(strip=True) for t in skill_tags)
+            skill_tags = soup.select('[data-qa="skills-element"], [data-qa*="vacancy-skill"]')
+            key_skills = ", ".join(dict.fromkeys(t.get_text(" ", strip=True) for t in skill_tags if t.get_text(strip=True)))
 
+            parts = []
+            if header_lines:
+                parts.append("\n".join(header_lines))
+            if body_text:
+                parts.append(body_text)
+            if key_skills:
+                parts.append(f"Ключевые навыки: {key_skills}")
+
+            description = "\n\n".join(parts).strip()
             return {"description": description, "company": company, "key_skills": key_skills}
         except Exception:
             logger.exception("hh RSS: ошибка при разборе страницы вакансии %s", url)
@@ -215,7 +262,6 @@ class HHRssParser(BaseParser):
 
 
 if __name__ == "__main__":
-    # Быстрый ручной тест: python parsers/hh_rss_parser.py
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     parser = HHRssParser()
     found = parser.fetch_vacancies()
@@ -226,7 +272,5 @@ if __name__ == "__main__":
             v.company = details["company"]
         if details["description"]:
             v.requirements = details["description"]
-            if details["key_skills"]:
-                v.requirements += f"\n\nКлючевые навыки: {details['key_skills']}"
         print(v.pretty())
         print("---")

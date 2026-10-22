@@ -1,20 +1,13 @@
 """
 Парсер вакансий с hh.ru через официальный публичный API.
-
-Документация: https://api.hh.ru/openapi/redoc
-
-Стратегия:
-1. Забираем список вакансий (order_by=publication_time — сначала свежие),
-   из него берём id, название, компанию, зарплату и краткий сниппет требований.
-2. Полное описание (requirements) для КАЖДОЙ вакансии — отдельный запрос
-   /vacancies/{id}. Чтобы не заваливать API лишними запросами, здесь мы
-   используем только сниппет из списка; main.py при желании может дозапросить
-   полное описание уже для тех вакансий, что оказались новыми (см. fetch_full_description).
 """
+import html
 import logging
+import re
 from datetime import datetime
 from typing import List, Optional
 
+from bs4 import BeautifulSoup
 import requests
 
 import config
@@ -49,19 +42,20 @@ def _format_salary(salary: Optional[dict]) -> str:
 def _clean_html(text: Optional[str]) -> str:
     if not text:
         return ""
-    # сниппеты hh.ru приходят с <highlighttext> тегами
-    return (
-        text.replace("<highlighttext>", "")
-        .replace("</highlighttext>", "")
-        .strip()
-    )
+    raw = text.replace("<highlighttext>", "").replace("</highlighttext>", "")
+    if "<" in raw and ">" in raw:
+        soup = BeautifulSoup(raw, "lxml")
+        cleaned = soup.get_text(separator="\n", strip=True)
+    else:
+        cleaned = raw
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in html.unescape(cleaned).splitlines()]
+    return "\n".join(line for line in lines if line)
 
 
 def _parse_dt(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
     try:
-        # hh.ru отдаёт формат вида "2024-05-01T10:00:00+0300"
         return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
     except ValueError:
         return None
@@ -79,9 +73,13 @@ class HHParser(BaseParser):
 
     def fetch_vacancies(self) -> List[Vacancy]:
         all_vacancies: List[Vacancy] = []
+        seen_ids = set()
         for keyword in self.keywords:
             try:
-                all_vacancies.extend(self._fetch_for_keyword(keyword))
+                for v in self._fetch_for_keyword(keyword):
+                    if v.external_id not in seen_ids:
+                        seen_ids.add(v.external_id)
+                        all_vacancies.append(v)
             except requests.RequestException as e:
                 logger.error("hh.ru: ошибка запроса для '%s': %s", keyword, e)
         return all_vacancies
@@ -101,12 +99,20 @@ class HHParser(BaseParser):
         result = []
         for item in data.get("items", []):
             snippet = item.get("snippet") or {}
-            requirements = " ".join(
-                filter(None, [
-                    _clean_html(snippet.get("requirement")),
-                    _clean_html(snippet.get("responsibility")),
-                ])
-            )
+            exp_name = (item.get("experience") or {}).get("name", "")
+            sched_name = (item.get("schedule") or {}).get("name", "")
+
+            req_parts = []
+            if exp_name:
+                req_parts.append(f"Требуемый опыт: {exp_name}.")
+            if sched_name:
+                req_parts.append(f"График: {sched_name}.")
+            if snippet.get("requirement"):
+                req_parts.append(f"Требования: {_clean_html(snippet.get('requirement'))}")
+            if snippet.get("responsibility"):
+                req_parts.append(f"Обязанности: {_clean_html(snippet.get('responsibility'))}")
+
+            requirements = " ".join(req_parts).strip()
             employer = (item.get("employer") or {}).get("name", "")
 
             result.append(Vacancy(
@@ -122,14 +128,37 @@ class HHParser(BaseParser):
         return result
 
     def fetch_full_description(self, vacancy_id: str) -> str:
-        """Дозапрос полного описания вакансии — вызывать только для тех
-        вакансий, что прошли дедупликацию (is_new), чтобы не тратить лимиты API."""
+        """Дозапрос полного описания вакансии со стажем, графиком, правами и ключевыми навыками."""
         url = f"{config.HH_API_URL}/{vacancy_id}"
         resp = self.session.get(url, timeout=config.REQUEST_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
+
+        header_lines = []
+        exp_name = (data.get("experience") or {}).get("name")
+        if exp_name:
+            header_lines.append(f"Требуемый опыт работы: {exp_name}")
+
+        emp_name = (data.get("employment") or {}).get("name")
+        sched_name = (data.get("schedule") or {}).get("name")
+        if emp_name or sched_name:
+            header_lines.append(f"Занятость и график: {', '.join(filter(None, [emp_name, sched_name]))}")
+
+        licenses = [
+            lic.get("id") for lic in (data.get("driver_license_types") or []) if isinstance(lic, dict) and lic.get("id")
+        ]
+        if licenses:
+            header_lines.append(f"Требуются водительские права категории: {', '.join(licenses)}")
+
         description = _clean_html(data.get("description"))
-        key_skills = ", ".join(s["name"] for s in data.get("key_skills", []))
+        key_skills = ", ".join(s["name"] for s in data.get("key_skills", []) if s.get("name"))
+
+        parts = []
+        if header_lines:
+            parts.append("\n".join(header_lines))
+        if description:
+            parts.append(description)
         if key_skills:
-            description += f"\n\nКлючевые навыки: {key_skills}"
-        return description
+            parts.append(f"Ключевые навыки: {key_skills}")
+
+        return "\n\n".join(parts).strip()
